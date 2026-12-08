@@ -1,0 +1,578 @@
+/* ══════════════════════════════════════════════════════════════════
+   SIGMAN — PLANOS PM (Fase 3a)
+   Montar o plano de cada máquina, os itens de cada modelo, copiar e aprovar.
+   Quem usa: Administração, ou Manutenção com Cargo PCM (o servidor confere de novo em toda ação).
+   Só funciona online: nada daqui entra na fila offline.
+   ══════════════════════════════════════════════════════════════════ */
+
+const PM_FREQS = ['Q', 'M', 'T', 'S', 'A'];
+const PM_FREQ_NOME = { Q: 'Quinzenal', M: 'Mensal', T: 'Trimestral', S: 'Semestral', A: 'Anual' };
+const PM_FREQ_DIAS = { Q: 14, M: 28, T: 84, S: 168, A: 336 };
+const PM_STATUS_LBL = { 'Rascunho': 'Rascunho', 'Em revisao': 'Em revisão', 'Aprovado': 'Aprovado' };
+const PM_STATUS_CLS = { 'Rascunho': 'b-pen', 'Em revisao': 'b-pre', 'Aprovado': 'b-mel' };
+
+// Estilos inline: dentro de .fg o CSS do sistema transforma checkbox em campo de texto (some o "check"); data/select soltos ficam brancos no tema escuro.
+const PM_CHK = 'appearance:auto;-webkit-appearance:checkbox;width:18px;height:18px;padding:0;';
+const PM_INP = 'background:var(--inp);color:var(--txt);border:1px solid var(--bord);border-radius:var(--rs);padding:8px;font-size:15px;';
+const PM = { dados: null, idx: null, aba: 'maquinas', filtro: { sala: '', busca: '', sit: '' },
+             busy: false, copia: null, modelo: null, mostrarInativos: false, filtroStatus: '' };
+
+// ═══ PM-FRONT-PURO:INICIO ═══ (sem DOM: testado em Node)
+function pmNorm_(s) { return String(s == null ? '' : s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim(); }
+function pmAtivo_(v) { return ['nao', 'n', 'false', '0', 'inativo', 'desativado', 'off'].indexOf(pmNorm_(v)) < 0; }
+function pmStatus_(v) { const s = pmNorm_(v).replace(/\s+/g, ''); return s === 'aprovado' ? 'Aprovado' : s === 'emrevisao' ? 'Em revisao' : 'Rascunho'; }
+
+// dados = resposta de GET pmPlanosTela. Devolve índices para a tela.
+function pmIndexar_(dados) {
+  const porMaq = {}, mod = {};
+  const getMod = (nome) => {
+    const k = pmNorm_(nome);
+    if (!k) return null;
+    if (!mod[k]) mod[k] = { key: k, nome: String(nome).trim(), itens: [], maqs: {}, total: 0, ativos: 0, rasc: 0, rev: 0, aprov: 0, inativos: 0 };
+    return mod[k];
+  };
+  ((dados && dados.planos) || []).forEach(p => {
+    const id = String(p.ID_Maquina == null ? '' : p.ID_Maquina).trim(), f = String(p.Freq == null ? '' : p.Freq).trim();
+    if (!id || PM_FREQS.indexOf(f) < 0) return;
+    const m = getMod(p.Modelo);
+    if (!pmAtivo_(p.Ativo)) return;
+    if (!porMaq[id]) porMaq[id] = { freqs: {}, modelo: '' };
+    if (!porMaq[id].freqs[f]) porMaq[id].freqs[f] = p;
+    if (m) { porMaq[id].modelo = porMaq[id].modelo || m.nome; m.maqs[id] = 1; }
+  });
+  ((dados && dados.itens) || []).forEach(it => {
+    const m = getMod(it.Modelo);
+    if (!m) return;
+    m.itens.push(it); m.total++;
+    if (!pmAtivo_(it.Ativo)) { m.inativos++; return; }
+    m.ativos++;
+    const st = pmStatus_(it.Status);
+    if (st === 'Aprovado') m.aprov++; else if (st === 'Em revisao') m.rev++; else m.rasc++;
+  });
+  const modelos = Object.keys(mod).map(k => mod[k]).sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+  return { porMaq, mod, modelos };
+}
+
+// Texto livre (um item por linha, prefixo opcional "M|" ou "T:") → [{Freq, Descricao}]
+function pmParseLinhas_(texto, freqPadrao) {
+  const out = [];
+  String(texto == null ? '' : texto).split(/\r?\n/).forEach(l => {
+    let t = l.replace(/\s+/g, ' ').trim().replace(/^[-•*]\s+/, '');
+    if (!t) return;
+    let f = freqPadrao;
+    const m = /^([QMTSAqmtsa])\s*[|:]\s*(.+)$/.exec(t);
+    if (m) { f = m[1].toUpperCase(); t = m[2].trim(); }
+    out.push({ Freq: f, Descricao: t });
+  });
+  return out;
+}
+
+// Próxima segunda-feira depois de 'hoje' (AAAA-MM-DD).
+function pmProxSegunda_(hoje) {
+  const p = String(hoje).split('-'), d = Date.UTC(+p[0], +p[1] - 1, +p[2]) / 864e5;
+  const w = new Date(d * 864e5).getUTCDay();
+  return new Date((d + ((8 - w) % 7 || 7)) * 864e5).toISOString().slice(0, 10);
+}
+
+// Itens da seleção que podem ir para o status 'para' (o servidor recusa tudo se um só não puder).
+function pmElegiveis_(itens, ids, para) {
+  const de = { 'Em revisao': ['Rascunho'], 'Aprovado': ['Em revisao'], 'Rascunho': ['Em revisao', 'Aprovado'] }[para];
+  if (!de) return [];
+  const sel = {}; (ids || []).forEach(i => { sel[String(i)] = 1; });
+  return (itens || []).filter(it => sel[String(it.ID_Item)] && de.indexOf(pmStatus_(it.Status)) >= 0 && (para === 'Rascunho' || pmAtivo_(it.Ativo)))
+                      .map(it => String(it.ID_Item));
+}
+
+// Lista da tela de máquinas. maquinas = db.maquinas; filtro = { sala, busca, sit }.
+function pmFiltrarMaquinas_(maquinas, idx, filtro) {
+  const busca = pmNorm_(filtro.busca);
+  return (maquinas || []).filter(m => {
+    if (filtro.sala && m.sala !== filtro.sala) return false;
+    if (busca && pmNorm_(m.nome + ' ' + (m.tag || '') + ' ' + m.sala).indexOf(busca) < 0) return false;
+    const pl = idx.porMaq[m.id];
+    if (filtro.sit === 'sem') return !pl;
+    if (filtro.sit === 'com') return !!pl;
+    if (filtro.sit === 'semitens') {
+      if (!pl) return false;
+      const md = idx.mod[pmNorm_(pl.modelo)];
+      return !md || md.aprov === 0;
+    }
+    return true;
+  });
+}
+// Agrupa por Sistema mantendo a ordem do 1º item de cada grupo. Sistema vazio = grupo "" (a tela mostra "Sem sistema").
+// Usa Map: um Sistema chamado "constructor" ou "__proto__" não pode colidir com propriedades de objeto.
+function pmAgrupar_(lista) {
+  const mapa = new Map();
+  (lista || []).forEach(it => {
+    const s = String(it.Sistema == null ? '' : it.Sistema).replace(/\s+/g, ' ').trim(), k = pmNorm_(s);
+    if (!mapa.has(k)) mapa.set(k, { sistema: s, itens: [] });
+    mapa.get(k).itens.push(it);
+  });
+  return [...mapa.values()];
+}
+
+// Sistemas já usados (todas as grafias únicas por texto normalizado), em ordem alfabética: alimenta a lista de sugestões.
+function pmSistemas_(itens) {
+  const mapa = new Map();
+  (itens || []).forEach(it => {
+    const s = String(it.Sistema == null ? '' : it.Sistema).replace(/\s+/g, ' ').trim();
+    if (s && !mapa.has(pmNorm_(s))) mapa.set(pmNorm_(s), s);
+  });
+  return [...mapa.values()].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+}
+// ═══ PM-FRONT-PURO:FIM ═══
+
+// ── Apoio de tela ───────────────────────────────────────────────────────────
+function pmHoje_() { return (PM.dados && PM.dados.hoje) || new Date().toISOString().slice(0, 10); }
+function pmToast_(msg, tipo, dur) { showToast(_esc(msg), tipo || 'ok', dur || 4500); }
+
+async function pmChamar_(body) {
+  if (PM.busy) return null;
+  PM.busy = true;
+  try {
+    const r = await apiPost(body, true); // true = não vai para a fila offline
+    if (!r) { pmToast_('Sem conexão com o servidor. Nada foi gravado.', 'er', 7000); return null; }
+    if (!r.ok) { pmToast_(r.error || r.code || 'Erro ao gravar.', 'er', 8000); return r; }
+    return r;
+  } finally { PM.busy = false; }
+}
+
+async function pmRecarregar_() {
+  const j = await apiGet({ action: 'pmPlanosTela' });
+  if (!j || !j.ok) { pmToast_((j && j.error) || 'Não foi possível carregar os planos.', 'er', 7000); return false; }
+  PM.dados = j; PM.idx = pmIndexar_(j);
+  return true;
+}
+
+function pmModal_(id, titulo, html, largura) {
+  let el = document.getElementById(id);
+  if (!el) { el = document.createElement('div'); el.className = 'mb'; el.id = id; document.body.appendChild(el); }
+  el.innerHTML = `<div class="modal" style="max-width:${largura || 560}px">
+    <div class="mhd"><div class="mtit">${titulo}</div><button class="mcl" onclick="pmFechar_('${id}')">×</button></div>${html}</div>`;
+  el.classList.add('on');
+}
+function pmFechar_(id) { const el = document.getElementById(id); if (el) { el.classList.remove('on'); el.innerHTML = ''; } }
+
+function pmMaq_(id) { return (db.maquinas || []).find(m => m.id === id) || null; }
+function pmFmtData_(s) { return /^\d{4}-\d{2}-\d{2}$/.test(String(s)) ? String(s).slice(8, 10) + '/' + String(s).slice(5, 7) + '/' + String(s).slice(0, 4) : ''; }
+
+// ── Página ──────────────────────────────────────────────────────────────────
+async function pmPlanosAbrir_(forcar) {
+  const corpo = document.getElementById('pm-corpo');
+  if (!corpo) return;
+  if (typeof ehPCM_ === 'function' && !ehPCM_(CU)) { corpo.innerHTML = '<div class="empty"><p>Só a Administração ou o PCM acessa esta página.</p></div>'; return; }
+  if (!PM.dados || forcar) {
+    corpo.innerHTML = '<div class="empty"><p>Carregando planos…</p></div>';
+    if (!(await pmRecarregar_())) { corpo.innerHTML = '<div class="empty"><p>Não foi possível carregar. Use “Atualizar”.</p></div>'; return; }
+  }
+  pmRender_();
+}
+
+function pmRender_() {
+  const corpo = document.getElementById('pm-corpo');
+  if (!corpo || !PM.idx) return;
+  const idx = PM.idx, maqs = db.maquinas || [];
+  const comPlano = maqs.filter(m => idx.porMaq[m.id]).length;
+  const aguardando = idx.modelos.reduce((s, m) => s + m.rev, 0), rascunhos = idx.modelos.reduce((s, m) => s + m.rasc, 0);
+  const aba = (id, lbl) => `<button class="btn btn-sm ${PM.aba === id ? 'btn-p' : 'btn-gh'}" onclick="pmAba_('${id}')">${lbl}</button>`;
+  corpo.innerHTML = `
+    <div class="card" style="margin-bottom:14px">
+      <div style="display:flex;gap:18px;flex-wrap:wrap;font-size:15px">
+        <div><strong>${comPlano}</strong> de ${maqs.length} máquinas com plano</div>
+        <div><strong>${rascunhos}</strong> itens em rascunho</div>
+        <div><strong style="color:${aguardando ? 'var(--org)' : 'inherit'}">${aguardando}</strong> aguardando aprovação</div>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;margin-bottom:14px">${aba('maquinas', '🏭 Máquinas')}${aba('modelos', '📋 Modelos e itens')}</div>
+    <div id="pm-aba"></div>`;
+  if (PM.aba === 'modelos') pmRenderModelos_(); else pmRenderMaquinas_();
+}
+
+function pmAba_(a) { PM.aba = a; pmRender_(); }
+
+// ── Aba Máquinas ────────────────────────────────────────────────────────────
+function pmRenderMaquinas_() {
+  const el = document.getElementById('pm-aba');
+  if (!el) return;
+  const f = PM.filtro;
+  const salas = [...new Set((db.maquinas || []).map(m => m.sala))].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  el.innerHTML = `
+    <div class="card" style="margin-bottom:14px">
+      <div class="fg-row fg-3">
+        <div class="fg"><label>Sala</label><select id="pm-f-sala" onchange="pmFiltrar_()"><option value="">Todas</option>${salas.map(s => `<option value="${_esc(s)}"${f.sala === s ? ' selected' : ''}>${_esc(s)}</option>`).join('')}</select></div>
+        <div class="fg"><label>Situação</label><select id="pm-f-sit" onchange="pmFiltrar_()">
+          <option value="">Todas</option><option value="sem"${f.sit === 'sem' ? ' selected' : ''}>Sem plano</option>
+          <option value="com"${f.sit === 'com' ? ' selected' : ''}>Com plano</option>
+          <option value="semitens"${f.sit === 'semitens' ? ' selected' : ''}>Com plano, sem itens aprovados</option></select></div>
+        <div class="fg"><label>Buscar</label><input type="text" id="pm-f-busca" placeholder="nome ou tag" value="${_esc(f.busca)}" oninput="pmFiltrar_(true)"></div>
+      </div>
+    </div>
+    <div id="pm-lista-maq"></div>`;
+  pmListaMaquinas_();
+}
+
+function pmFiltrar_(soBusca) {
+  PM.filtro = { sala: document.getElementById('pm-f-sala').value, sit: document.getElementById('pm-f-sit').value, busca: document.getElementById('pm-f-busca').value };
+  pmListaMaquinas_();
+}
+
+function pmListaMaquinas_() {
+  const el = document.getElementById('pm-lista-maq');
+  if (!el) return;
+  const idx = PM.idx, lista = pmFiltrarMaquinas_(db.maquinas || [], idx, PM.filtro);
+  if (!lista.length) { el.innerHTML = '<div class="empty"><p>Nenhuma máquina encontrada.</p></div>'; return; }
+  const porSala = {};
+  lista.forEach(m => { (porSala[m.sala] = porSala[m.sala] || []).push(m); });
+  el.innerHTML = Object.keys(porSala).sort((a, b) => a.localeCompare(b, 'pt-BR')).map(sala => `
+    <div style="margin-bottom:12px">
+      <div style="font-size:13px;font-weight:700;color:var(--txt3);text-transform:uppercase;letter-spacing:1px;padding:6px 0;border-bottom:1px solid var(--bord);margin-bottom:4px;display:flex;justify-content:space-between">
+        <span>${_esc(sala)}</span><span style="font-weight:400">${porSala[sala].length}</span></div>
+      ${porSala[sala].map(m => {
+        const pl = idx.porMaq[m.id], md = pl ? idx.mod[pmNorm_(pl.modelo)] : null;
+        const chips = pl ? PM_FREQS.filter(f => pl.freqs[f]).map(f => `<span class="badge b-pre" title="${PM_FREQ_NOME[f]} — primeira ${_esc(pmFmtData_(pl.freqs[f].Primeira))}">${f}</span>`).join(' ') : '';
+        const aviso = pl && (!md || md.aprov === 0) ? `<span class="badge b-pen">sem itens aprovados</span>` : '';
+        return `<div class="edit-row" style="align-items:center;gap:10px;flex-wrap:wrap">
+          <div style="flex:1;min-width:180px">
+            <div style="font-size:15px;font-weight:500">${_esc(m.nome)}${m.tag ? ` <span style="font-size:12px;color:var(--txt3)">${_esc(m.tag)}</span>` : ''}</div>
+            <div style="font-size:13px;color:var(--txt3)">${pl ? 'Modelo: <span style="color:var(--txt2)">' + _esc(pl.modelo || '—') + '</span>' + (md ? ' · ' + md.aprov + '/' + md.ativos + ' itens aprovados' : '') : 'Sem plano'}</div>
+          </div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">${chips} ${aviso}</div>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-sm btn-gh" data-mid="${_esc(m.id)}" onclick="pmAbrirPlano_(this.dataset.mid)">${pl ? '✎ Plano' : '＋ Montar'}</button>
+            ${pl ? `<button class="btn btn-sm btn-gh" data-mid="${_esc(m.id)}" onclick="pmAbrirCopia_(this.dataset.mid)">⧉ Copiar</button>` : ''}
+          </div></div>`;
+      }).join('')}
+    </div>`).join('');
+}
+
+// ── Modal: plano da máquina ─────────────────────────────────────────────────
+function pmAbrirPlano_(id) {
+  const m = pmMaq_(id); if (!m) return;
+  const pl = PM.idx.porMaq[id], hoje = pmHoje_();
+  const modelo = (pl && pl.modelo) || m.modeloPadrao || '';
+  const linhas = PM_FREQS.map(f => {
+    const p = pl && pl.freqs[f];
+    return `<div style="display:grid;grid-template-columns:28px 1fr 160px;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--bord)">
+      <input type="checkbox" id="pm-pf-${f}" ${p ? 'checked' : ''} onchange="pmPlanoMarcou_('${f}')" style="width:20px;height:20px">
+      <label for="pm-pf-${f}" style="font-size:15px">${PM_FREQ_NOME[f]} <span style="color:var(--txt3);font-size:13px">(${f} · a cada ${PM_FREQ_DIAS[f]} dias)</span></label>
+      <input type="date" id="pm-pd-${f}" value="${p ? _esc(String(p.Primeira).slice(0, 10)) : ''}" ${p ? '' : 'disabled'} onchange="pmPlanoAviso_()" style="${PM_INP}">
+    </div>`;
+  }).join('');
+  const nomes = PM.idx.modelos.map(x => `<option value="${_esc(x.nome)}">`).join('');
+  pmModal_('m-pm-plano', 'Plano — ' + _esc(m.nome), `
+    <div style="font-size:14px;color:var(--txt3);margin-bottom:12px">${_esc(m.sala)}${m.tag ? ' · ' + _esc(m.tag) : ''}</div>
+    <div class="fg"><label>Modelo de itens (máquinas iguais usam o mesmo)</label>
+      <input type="text" id="pm-p-modelo" list="pm-dl-modelos" maxlength="60" value="${_esc(modelo)}" placeholder="ex.: TFS ULMA">
+      <datalist id="pm-dl-modelos">${nomes}</datalist></div>
+    <div style="font-size:14px;color:var(--txt3);margin:6px 0">Marque as frequências e a data da primeira. O dia da semana da primeira data vale para todas as O.S. daquela frequência. Na mesma data, a maior frequência cobre as menores.</div>
+    ${linhas}
+    <div id="pm-p-aviso" style="font-size:14px;color:var(--org);margin-top:8px"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px">
+      <button class="btn btn-gh" onclick="pmFechar_('m-pm-plano')">Cancelar</button>
+      <button class="btn btn-p" data-mid="${_esc(id)}" onclick="pmSalvarPlano_(this.dataset.mid)">💾 Salvar plano</button>
+    </div>`);
+  pmPlanoAviso_();
+}
+
+function pmPlanoMarcou_(f) {
+  const ck = document.getElementById('pm-pf-' + f), dt = document.getElementById('pm-pd-' + f);
+  dt.disabled = !ck.checked;
+  if (ck.checked && !dt.value) {
+    const outra = PM_FREQS.map(x => document.getElementById('pm-pd-' + x)).find(e => e && !e.disabled && e.value);
+    dt.value = outra ? outra.value : pmProxSegunda_(pmHoje_());
+  }
+  pmPlanoAviso_();
+}
+
+function pmPlanoAviso_() {
+  const av = document.getElementById('pm-p-aviso'); if (!av) return;
+  const hoje = pmHoje_(), msgs = [];
+  PM_FREQS.forEach(f => {
+    const ck = document.getElementById('pm-pf-' + f), dt = document.getElementById('pm-pd-' + f);
+    if (!ck || !ck.checked || !dt.value) return;
+    const w = new Date(dt.value + 'T00:00:00Z').getUTCDay();
+    if (w === 0 || w === 6) msgs.push(`${PM_FREQ_NOME[f]}: a data cai em fim de semana.`);
+    if (dt.value < hoje) msgs.push(`${PM_FREQ_NOME[f]}: data no passado — a última ocorrência já vencida aparece como atrasada.`);
+  });
+  av.innerHTML = msgs.map(_esc).join('<br>');
+}
+
+async function pmSalvarPlano_(id) {
+  const m = pmMaq_(id); if (!m) return;
+  const modelo = document.getElementById('pm-p-modelo').value.replace(/\s+/g, ' ').trim();
+  if (!modelo) { pmToast_('Informe o modelo de itens.', 'war'); return; }
+  const pl = PM.idx.porMaq[id], planos = [];
+  for (const f of PM_FREQS) {
+    const ck = document.getElementById('pm-pf-' + f).checked, dt = document.getElementById('pm-pd-' + f).value;
+    if (ck) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dt)) { pmToast_('Informe a data da primeira (' + PM_FREQ_NOME[f] + ').', 'war'); return; }
+      planos.push({ Freq: f, Primeira: dt });
+    } else if (pl && pl.freqs[f]) planos.push({ Freq: f, Ativo: 'Nao' });
+  }
+  if (!planos.length) { pmToast_('Marque ao menos uma frequência.', 'war'); return; }
+  const r = await pmChamar_({ action: 'pmSalvarPlanos', id_maquina: id, modelo, planos });
+  if (!r || !r.ok) return;
+  pmFechar_('m-pm-plano');
+  const s = r.resumo || {};
+  pmToast_(`Plano salvo: ${s.criados || 0} novo(s), ${s.atualizados || 0} alterado(s), ${s.desativados || 0} desativado(s).`);
+  (r.avisos || []).forEach(a => pmToast_(a, 'war', 7000));
+  if (r.itens && r.itens.aprovados === 0) pmToast_('O modelo “' + r.modelo + '” ainda não tem itens aprovados. Monte os itens na aba Modelos e itens.', 'war', 9000);
+  if (await pmRecarregar_()) pmRender_();
+}
+
+// ── Modal: copiar plano ─────────────────────────────────────────────────────
+function pmAbrirCopia_(id) {
+  const m = pmMaq_(id), pl = PM.idx.porMaq[id]; if (!m || !pl) return;
+  const freqsOrig = PM_FREQS.filter(f => pl.freqs[f]);
+  PM.copia = { origem: id, sel: new Set(), sala: m.sala, busca: '', sobrescrever: false };
+  pmModal_('m-pm-copia', 'Copiar plano — ' + _esc(m.nome), `
+    <div style="font-size:14px;color:var(--txt3);margin-bottom:10px">As datas mantêm a mesma distância entre as frequências do plano de origem. Modelo: ${_esc(pl.modelo || '—')}.</div>
+    <div class="fg-row">
+      <div class="fg"><label>Primeira data</label><input type="date" id="pm-c-prim" value="${_esc(pmProxSegunda_(pmHoje_()))}"></div>
+      <div class="fg"><label>Escalonar (dias úteis entre máquinas)</label><select id="pm-c-passo">
+        <option value="0">0 — todas na mesma data</option><option value="1" selected>1 — uma máquina por dia útil</option>
+        <option value="2">2</option><option value="3">3</option><option value="5">5</option></select></div>
+    </div>
+    <div class="fg"><label>Frequências a copiar</label><div style="display:flex;gap:14px;flex-wrap:wrap">${freqsOrig.map(f => `<label style="display:flex;gap:6px;align-items:center;font-size:15px"><input type="checkbox" class="pm-c-fq" value="${f}" checked style="${PM_CHK}"> ${PM_FREQ_NOME[f]}</label>`).join('')}</div></div>
+    <div class="fg"><label>Modelo de itens (deixe como está para usar o mesmo)</label><input type="text" id="pm-c-modelo" maxlength="60" value="${_esc(pl.modelo || '')}"></div>
+    <div class="fg-row">
+      <div class="fg"><label>Filtrar sala</label><select id="pm-c-sala" onchange="pmCopiaFiltro_()"><option value="">Todas</option>${[...new Set((db.maquinas || []).map(x => x.sala))].sort((a, b) => a.localeCompare(b, 'pt-BR')).map(s => `<option value="${_esc(s)}"${s === m.sala ? ' selected' : ''}>${_esc(s)}</option>`).join('')}</select></div>
+      <div class="fg"><label>Buscar</label><input type="text" id="pm-c-busca" placeholder="nome ou tag" oninput="pmCopiaFiltro_()"></div>
+    </div>
+    <label style="display:flex;gap:8px;align-items:center;font-size:15px;margin-bottom:8px"><input type="checkbox" id="pm-c-sobre" onchange="pmCopiaFiltro_()" style="width:18px;height:18px"> Substituir o plano das máquinas que já têm</label>
+    <div style="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+      <button class="btn btn-sm btn-gh" onclick="pmCopiaMarcar_(true)">Marcar visíveis</button>
+      <button class="btn btn-sm btn-gh" onclick="pmCopiaMarcar_(false)">Limpar seleção</button>
+      <span id="pm-c-cont" style="font-size:14px;color:var(--txt3);align-self:center"></span>
+    </div>
+    <div id="pm-c-lista" style="max-height:240px;overflow-y:auto;border:1px solid var(--bord);border-radius:var(--rs);padding:4px 10px"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px">
+      <button class="btn btn-gh" onclick="pmFechar_('m-pm-copia')">Cancelar</button>
+      <button class="btn btn-p" onclick="pmExecutarCopia_()">⧉ Copiar plano</button>
+    </div>`, 640);
+  pmCopiaFiltro_();
+}
+
+function pmCopiaVisiveis_() {
+  const c = PM.copia, sala = document.getElementById('pm-c-sala').value, busca = pmNorm_(document.getElementById('pm-c-busca').value);
+  const sobre = document.getElementById('pm-c-sobre').checked;
+  return (db.maquinas || []).filter(m => m.id !== c.origem && (!sala || m.sala === sala) &&
+    (!busca || pmNorm_(m.nome + ' ' + (m.tag || '')).indexOf(busca) >= 0)).map(m => ({ m, tem: !!PM.idx.porMaq[m.id], bloqueada: !!PM.idx.porMaq[m.id] && !sobre }));
+}
+
+function pmCopiaFiltro_() {
+  const el = document.getElementById('pm-c-lista'); if (!el) return;
+  const c = PM.copia, vis = pmCopiaVisiveis_();
+  vis.forEach(v => { if (v.bloqueada) c.sel.delete(v.m.id); });
+  el.innerHTML = vis.length ? vis.map(v => `<label style="display:flex;gap:10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--bord);font-size:15px;${v.bloqueada ? 'opacity:.5' : ''}">
+      <input type="checkbox" data-mid="${_esc(v.m.id)}" ${c.sel.has(v.m.id) ? 'checked' : ''} ${v.bloqueada ? 'disabled' : ''} onchange="pmCopiaToggle_(this)" style="width:18px;height:18px">
+      <span>${_esc(v.m.nome)}${v.m.tag ? ' <span style="font-size:12px;color:var(--txt3)">' + _esc(v.m.tag) + '</span>' : ''}${v.tem ? ' <span class="badge b-pen">já tem plano</span>' : ''}</span></label>`).join('')
+    : '<div style="padding:10px;color:var(--txt3)">Nenhuma máquina.</div>';
+  pmCopiaCont_();
+}
+function pmCopiaToggle_(cb) { if (cb.checked) PM.copia.sel.add(cb.dataset.mid); else PM.copia.sel.delete(cb.dataset.mid); pmCopiaCont_(); }
+function pmCopiaMarcar_(on) {
+  const c = PM.copia;
+  if (!on) c.sel.clear(); else pmCopiaVisiveis_().forEach(v => { if (!v.bloqueada) c.sel.add(v.m.id); });
+  pmCopiaFiltro_();
+}
+function pmCopiaCont_() { const e = document.getElementById('pm-c-cont'); if (e) e.textContent = PM.copia.sel.size + ' máquina(s) selecionada(s)'; }
+
+async function pmExecutarCopia_() {
+  const c = PM.copia; if (!c) return;
+  const prim = document.getElementById('pm-c-prim').value;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(prim)) { pmToast_('Informe a primeira data.', 'war'); return; }
+  if (!c.sel.size) { pmToast_('Marque ao menos uma máquina.', 'war'); return; }
+  const freqs = [...document.querySelectorAll('.pm-c-fq:checked')].map(e => e.value);
+  if (!freqs.length) { pmToast_('Marque ao menos uma frequência.', 'war'); return; }
+  const modelo = document.getElementById('pm-c-modelo').value.replace(/\s+/g, ' ').trim();
+  const body = { action: 'pmCopiarPlano', de_maquina: c.origem, para_maquinas: [...c.sel], primeira: prim, passo_dias_uteis: Number(document.getElementById('pm-c-passo').value),
+                 freqs, sobrescrever: document.getElementById('pm-c-sobre').checked };
+  if (modelo) body.modelo = modelo;
+  if (!confirm('Copiar o plano para ' + c.sel.size + ' máquina(s)?')) return;
+  const r = await pmChamar_(body);
+  if (!r || !r.ok) return;
+  pmFechar_('m-pm-copia');
+  pmToast_(`Plano copiado para ${(r.copiadas || []).length} máquina(s)` + ((r.pulados || []).length ? `; ${r.pulados.length} já tinha(m) plano e foi(ram) pulada(s).` : '.'), 'ok', 7000);
+  (r.avisos || []).slice(0, 3).forEach(a => pmToast_(a, 'war', 7000));
+  if (r.itens && r.itens.aprovados === 0) pmToast_('O modelo “' + r.modelo + '” ainda não tem itens aprovados.', 'war', 9000);
+  if (await pmRecarregar_()) pmRender_();
+}
+
+// ── Aba Modelos e itens ─────────────────────────────────────────────────────
+function pmRenderModelos_() {
+  const el = document.getElementById('pm-aba'); if (!el) return;
+  const mods = PM.idx.modelos;
+  el.innerHTML = `<div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button class="btn btn-sm btn-p" onclick="pmNovoModelo_()">＋ Novo modelo</button></div>` +
+    (mods.length ? mods.map(m => `<div class="edit-row" style="align-items:center;gap:10px;flex-wrap:wrap">
+      <div style="flex:1;min-width:180px"><div style="font-size:15px;font-weight:500">${_esc(m.nome)}</div>
+        <div style="font-size:13px;color:var(--txt3)">${Object.keys(m.maqs).length} máquina(s) · ${m.ativos} iten(s) ativo(s)</div></div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap">
+        ${m.rasc ? `<span class="badge b-pen">${m.rasc} rascunho</span>` : ''}${m.rev ? `<span class="badge b-pre">${m.rev} em revisão</span>` : ''}${m.aprov ? `<span class="badge b-mel">${m.aprov} aprovado(s)</span>` : ''}
+        ${!m.ativos ? '<span class="badge b-pen">sem itens</span>' : ''}</div>
+      <button class="btn btn-sm btn-gh" data-k="${_esc(m.key)}" onclick="pmAbrirModelo_(this.dataset.k)">Abrir itens</button></div>`).join('')
+      : '<div class="empty"><p>Nenhum modelo ainda. Crie um novo ou monte o plano de uma máquina.</p></div>');
+}
+
+function pmNovoModelo_() {
+  const nome = (prompt('Nome do novo modelo (ex.: TFS ULMA):') || '').replace(/\s+/g, ' ').trim();
+  if (!nome) return;
+  if (nome.length > 60) { pmToast_('Nome acima de 60 caracteres.', 'war'); return; }
+  const k = pmNorm_(nome);
+  PM.modelo = { key: k, nome: PM.idx.mod[k] ? PM.idx.mod[k].nome : nome, sel: new Set() };
+  PM.filtroStatus = ''; PM.mostrarInativos = false;
+  pmModeloModal_();
+}
+
+function pmAbrirModelo_(key) {
+  const m = PM.idx.mod[key]; if (!m) return;
+  PM.modelo = { key, nome: m.nome, sel: new Set() };
+  PM.filtroStatus = ''; PM.mostrarInativos = false;
+  pmModeloModal_();
+}
+
+function pmModeloAtual_() { return PM.idx.mod[PM.modelo.key] || { nome: PM.modelo.nome, itens: [], ativos: 0, aprov: 0, rev: 0, rasc: 0, inativos: 0 }; }
+
+function pmModeloModal_() {
+  const md = pmModeloAtual_();
+  const outros = PM.idx.modelos.filter(x => x.key !== PM.modelo.key && x.ativos > 0);
+  pmModal_('m-pm-modelo', 'Itens — ' + _esc(md.nome), `
+    <div id="pm-m-resumo" style="font-size:14px;color:var(--txt3);margin-bottom:10px"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+      <select id="pm-m-fst" onchange="pmFiltroStatus_()" style="${PM_INP}">
+        <option value="">Todos os status</option><option value="Rascunho">Rascunho</option><option value="Em revisao">Em revisão</option><option value="Aprovado">Aprovado</option></select>
+      <label style="display:flex;gap:6px;align-items:center;font-size:14px"><input type="checkbox" id="pm-m-inat" onchange="pmFiltroStatus_()" style="width:16px;height:16px"> mostrar inativos</label>
+      <button class="btn btn-sm btn-gh" onclick="pmModeloSelTodos_(true)">Marcar visíveis</button>
+      <button class="btn btn-sm btn-gh" onclick="pmModeloSelTodos_(false)">Limpar</button>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+      <button class="btn btn-sm btn-gh" onclick="pmMudarStatus_('Em revisao')">➜ Enviar p/ revisão</button>
+      <button class="btn btn-sm btn-p" onclick="pmMudarStatus_('Aprovado')">✔ Aprovar</button>
+      <button class="btn btn-sm btn-gh" onclick="pmMudarStatus_('Rascunho')">↩ Devolver p/ rascunho</button>
+    </div>
+    <div id="pm-m-itens" style="max-height:340px;overflow-y:auto;border:1px solid var(--bord);border-radius:var(--rs);padding:4px 10px;margin-bottom:14px"></div>
+    <details style="margin-bottom:10px"><summary style="cursor:pointer;font-size:15px;font-weight:600">＋ Adicionar itens</summary>
+      <div class="fg-row" style="margin-top:10px">
+        <div class="fg"><label>Disciplina</label><select id="pm-a-disc"><option value="Mecanico">Mecânico</option><option value="Eletrico">Elétrico</option></select></div>
+        <div class="fg"><label>Frequência padrão</label><select id="pm-a-freq">${PM_FREQS.map(f => `<option value="${f}"${f === 'M' ? ' selected' : ''}>${PM_FREQ_NOME[f]} (${f})</option>`).join('')}</select></div>
+      </div>
+      <div class="fg"><label>Sistema / conjunto (opcional, vale para todas as linhas)</label>
+        <input type="text" id="pm-a-sis" list="pm-dl-sis" maxlength="60" placeholder="ex.: Circuito Pneumático"><datalist id="pm-dl-sis">${pmSistemas_(PM.dados.itens).map(x => `<option value="${_esc(x)}">`).join('')}</datalist></div>
+      <div class="fg"><label>Um item por linha (opcional: “T|texto” muda a frequência da linha)</label>
+        <textarea id="pm-a-txt" rows="5" placeholder="Verificar correias&#10;T|Lubrificar rolamentos"></textarea></div>
+      <button class="btn btn-sm btn-p" onclick="pmAdicionarItens_()">Adicionar como rascunho</button>
+    </details>
+    <details><summary style="cursor:pointer;font-size:15px;font-weight:600">⧉ Copiar itens de outro modelo</summary>
+      <div class="fg" style="margin-top:10px"><label>Modelo de origem</label><select id="pm-k-de"><option value="">Selecione…</option>${outros.map(x => `<option value="${_esc(x.nome)}">${_esc(x.nome)} (${x.ativos})</option>`).join('')}</select></div>
+      <div class="fg"><label>Frequências</label><div style="display:flex;gap:14px;flex-wrap:wrap">${PM_FREQS.map(f => `<label style="display:flex;gap:6px;align-items:center;font-size:15px"><input type="checkbox" class="pm-k-fq" value="${f}" checked style="${PM_CHK}"> ${PM_FREQ_NOME[f]}</label>`).join('')}</div></div>
+      <button class="btn btn-sm btn-p" onclick="pmCopiarItens_()">Copiar como rascunho</button>
+    </details>`, 820);
+  document.getElementById('pm-m-fst').value = PM.filtroStatus;
+  document.getElementById('pm-m-inat').checked = PM.mostrarInativos;
+  pmModeloLista_();
+}
+
+function pmFiltroStatus_() { PM.filtroStatus = document.getElementById('pm-m-fst').value; PM.mostrarInativos = document.getElementById('pm-m-inat').checked; pmModeloLista_(); }
+
+function pmModeloVisiveis_() {
+  return pmModeloAtual_().itens.filter(it => (PM.mostrarInativos || pmAtivo_(it.Ativo)) && (!PM.filtroStatus || pmStatus_(it.Status) === PM.filtroStatus));
+}
+
+function pmModeloLista_() {
+  const el = document.getElementById('pm-m-itens'); if (!el) return;
+  const md = pmModeloAtual_(), vis = pmModeloVisiveis_(), sel = PM.modelo.sel;
+  document.getElementById('pm-m-resumo').textContent = `${md.ativos} item(ns) ativo(s): ${md.rasc} rascunho · ${md.rev} em revisão · ${md.aprov} aprovado(s)` + (md.inativos ? ` · ${md.inativos} inativo(s)` : '');
+  if (!vis.length) { el.innerHTML = '<div style="padding:12px;color:var(--txt3)">Nenhum item. Use “Adicionar itens” ou “Copiar itens”.</div>'; return; }
+  const ord = (a, b) => (Number(a.Ordem) || 1e9) - (Number(b.Ordem) || 1e9) || String(a.ID_Item).localeCompare(String(b.ID_Item));
+  const linhaItem = (it) => {
+    const st = pmStatus_(it.Status), ina = !pmAtivo_(it.Ativo);
+    return `<div style="display:flex;gap:10px;align-items:flex-start;padding:7px 0;border-bottom:1px solid var(--bord);${ina ? 'opacity:.5' : ''}">
+      <input type="checkbox" data-id="${_esc(it.ID_Item)}" ${sel.has(String(it.ID_Item)) ? 'checked' : ''} onchange="pmItemToggle_(this)" style="width:18px;height:18px;margin-top:3px">
+      <div style="flex:1;font-size:15px">${_esc(it.Descricao)}${ina ? ' <span class="badge b-pen">inativo</span>' : ''}</div>
+      <span class="badge b-pre" title="${PM_FREQ_NOME[it.Freq] || ''} · origem: ${_esc(it.Freq_Origem || 'Manual')}">${_esc(it.Freq)}</span>
+      <span class="badge ${PM_STATUS_CLS[st]}">${PM_STATUS_LBL[st]}</span>
+      <button class="btn btn-sm btn-gh" data-id="${_esc(it.ID_Item)}" onclick="pmEditarItem_(this.dataset.id)">✎</button></div>`;
+  };
+  const grupo = (disc, rot) => {
+    const L = vis.filter(it => String(it.Disciplina).trim() === disc).sort(ord);
+    if (!L.length) return '';
+    return `<div style="font-size:13px;font-weight:700;color:var(--txt3);text-transform:uppercase;letter-spacing:1px;padding:8px 0 4px">${rot}</div>` +
+      pmAgrupar_(L).map(g => `<div style="font-size:14px;font-weight:600;color:var(--txt2);padding:8px 0 2px">${g.sistema ? _esc(g.sistema) : '<span style="font-weight:400;font-style:italic">Sem sistema</span>'}</div>` + g.itens.map(linhaItem).join('')).join('');
+  };
+  el.innerHTML = grupo('Mecanico', 'Mecânico') + grupo('Eletrico', 'Elétrico');
+}
+
+function pmItemToggle_(cb) { if (cb.checked) PM.modelo.sel.add(cb.dataset.id); else PM.modelo.sel.delete(cb.dataset.id); }
+function pmModeloSelTodos_(on) { const s = PM.modelo.sel; if (!on) s.clear(); else pmModeloVisiveis_().forEach(it => s.add(String(it.ID_Item))); pmModeloLista_(); }
+
+async function pmMudarStatus_(para) {
+  const md = pmModeloAtual_(), ids = pmElegiveis_(md.itens, [...PM.modelo.sel], para);
+  if (!ids.length) { pmToast_('Marque itens que possam ir para “' + PM_STATUS_LBL[para] + '” (' + ({ 'Em revisao': 'rascunhos', 'Aprovado': 'itens em revisão', 'Rascunho': 'itens em revisão ou aprovados' })[para] + ').', 'war', 6000); return; }
+  const ignorados = PM.modelo.sel.size - ids.length;
+  if (!confirm((para === 'Aprovado' ? 'Aprovar ' : para === 'Rascunho' ? 'Devolver para rascunho ' : 'Enviar para revisão ') + ids.length + ' item(ns)?' + (ignorados ? '\n(' + ignorados + ' marcado(s) não se aplicam e serão ignorados.)' : ''))) return;
+  const r = await pmChamar_({ action: 'pmAprovarItens', ids, para });
+  if (!r || !r.ok) return;
+  pmToast_(r.alterados + ' item(ns) → ' + PM_STATUS_LBL[para] + '.');
+  PM.modelo.sel.clear();
+  if (await pmRecarregar_()) { pmModeloLista_(); if (PM.aba) pmRender_(); }
+}
+
+async function pmAdicionarItens_() {
+  const linhas = pmParseLinhas_(document.getElementById('pm-a-txt').value, document.getElementById('pm-a-freq').value);
+  if (!linhas.length) { pmToast_('Digite ao menos um item.', 'war'); return; }
+  const disc = document.getElementById('pm-a-disc').value, sis = document.getElementById('pm-a-sis').value.replace(/\s+/g, ' ').trim();
+  const r = await pmChamar_({ action: 'pmItensLote', modelo: PM.modelo.nome, itens: linhas.map(l => ({ Disciplina: disc, Freq: l.Freq, Descricao: l.Descricao, Sistema: sis })) });
+  if (!r || !r.ok) return;
+  pmToast_(`${r.criados} item(ns) criado(s) como rascunho` + (r.pulados ? `; ${r.pulados} já existia(m).` : '.'));
+  PM.modelo.nome = r.modelo; PM.modelo.key = pmNorm_(r.modelo);
+  document.getElementById('pm-a-txt').value = ''; // mantém o Sistema digitado: o próximo lote costuma ser do mesmo conjunto
+  if (await pmRecarregar_()) { pmModeloLista_(); pmRender_(); }
+}
+
+async function pmCopiarItens_() {
+  const de = document.getElementById('pm-k-de').value;
+  if (!de) { pmToast_('Escolha o modelo de origem.', 'war'); return; }
+  const freqs = [...document.querySelectorAll('.pm-k-fq:checked')].map(e => e.value);
+  if (!freqs.length) { pmToast_('Marque ao menos uma frequência.', 'war'); return; }
+  const r = await pmChamar_({ action: 'pmCopiarItens', de, para: PM.modelo.nome, freqs });
+  if (!r || !r.ok) return;
+  pmToast_(`${r.criados} item(ns) copiado(s) como rascunho` + (r.pulados ? `; ${r.pulados} já existia(m).` : '.') + ' Precisam de nova aprovação.', 'ok', 7000);
+  PM.modelo.nome = r.modelo; PM.modelo.key = pmNorm_(r.modelo);
+  if (await pmRecarregar_()) { pmModeloModal_(); pmRender_(); }
+}
+
+// ── Editar um item ──────────────────────────────────────────────────────────
+function pmEditarItem_(id) {
+  const it = pmModeloAtual_().itens.find(x => String(x.ID_Item) === String(id)); if (!it) return;
+  PM.itemEd = String(id);
+  pmModal_('m-pm-item', 'Editar item', `
+    ${pmStatus_(it.Status) !== 'Rascunho' ? '<div style="font-size:14px;color:var(--org);margin-bottom:10px">Item já enviado/aprovado: mudar disciplina, frequência ou descrição volta o item para Rascunho. Mudar só o Sistema não.</div>' : ''}
+    <div class="fg-row">
+      <div class="fg"><label>Disciplina</label><select id="pm-e-disc"><option value="Mecanico"${it.Disciplina === 'Mecanico' ? ' selected' : ''}>Mecânico</option><option value="Eletrico"${it.Disciplina === 'Eletrico' ? ' selected' : ''}>Elétrico</option></select></div>
+      <div class="fg"><label>Frequência</label><select id="pm-e-freq">${PM_FREQS.map(f => `<option value="${f}"${it.Freq === f ? ' selected' : ''}>${PM_FREQ_NOME[f]} (${f})</option>`).join('')}</select></div>
+    </div>
+    <div class="fg"><label>Sistema / conjunto</label><input type="text" id="pm-e-sis" list="pm-dl-sis-e" maxlength="60" value="${_esc(it.Sistema || '')}"><datalist id="pm-dl-sis-e">${pmSistemas_(PM.dados.itens).map(x => `<option value="${_esc(x)}">`).join('')}</datalist></div>
+    <div class="fg"><label>Descrição</label><textarea id="pm-e-desc" rows="3" maxlength="500">${_esc(it.Descricao)}</textarea></div>
+    <div class="fg-row">
+      <div class="fg"><label>Ordem</label><input type="number" id="pm-e-ord" min="1" max="9999" value="${_esc(it.Ordem)}"></div>
+      <div class="fg"><label>Ativo</label><select id="pm-e-ativo"><option value="Sim"${pmAtivo_(it.Ativo) ? ' selected' : ''}>Sim</option><option value="Nao"${pmAtivo_(it.Ativo) ? '' : ' selected'}>Não</option></select></div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
+      <button class="btn btn-gh" onclick="pmFechar_('m-pm-item')">Cancelar</button>
+      <button class="btn btn-p" onclick="pmSalvarItem_()">💾 Salvar</button></div>`, 520);
+}
+
+async function pmSalvarItem_() {
+  const id = PM.itemEd; if (!id) return;
+  const row = { Disciplina: document.getElementById('pm-e-disc').value, Freq: document.getElementById('pm-e-freq').value,
+                Descricao: document.getElementById('pm-e-desc').value.replace(/\s+/g, ' ').trim(),
+                Sistema: document.getElementById('pm-e-sis').value.replace(/\s+/g, ' ').trim(),
+                Ordem: parseInt(document.getElementById('pm-e-ord').value, 10), Ativo: document.getElementById('pm-e-ativo').value };
+  if (!isFinite(row.Ordem)) { pmToast_('Ordem inválida.', 'war'); return; }
+  const r = await pmChamar_({ action: 'update', sheet: 'modelosItens', id, idCol: 'ID_Item', row });
+  if (!r || !r.ok) return;
+  pmFechar_('m-pm-item');
+  pmToast_(r.voltouRascunho ? 'Item salvo e devolvido para Rascunho (precisa de nova aprovação).' : 'Item salvo.', r.voltouRascunho ? 'war' : 'ok', 6000);
+  if (await pmRecarregar_()) { pmModeloLista_(); pmRender_(); }
+}
