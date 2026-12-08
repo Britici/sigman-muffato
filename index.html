@@ -119,6 +119,7 @@
      </div>
     </div>
     <div id="dash-banner" style="display:none"></div>
+    <div id="dash-insp-alert" style="display:none"></div>
     <div class="stats" id="d-stats"></div>
 
   <!-- Disponibilidade + Meta PCM + Tendência na mesma linha -->
@@ -323,6 +324,17 @@
       <div id="sol-lista-concluidas"></div>
     </div>
     </div>
+
+   <!-- PLANOS PM (v22) -->
+   <div class="pg" id="pg-planos-pm">
+    <div class="ph">
+     <div class="pt"><small>PCM</small>Planos PM</div>
+     <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn btn-sm btn-gh" onclick="pmPlanosAbrir_(true)">🔄 Atualizar</button>
+     </div>
+    </div>
+    <div id="pm-corpo"></div>
+   </div>
 
    <!-- INSPEÇÃO DIÁRIA -->
    <div class="pg" id="pg-inspecao">
@@ -808,18 +820,19 @@
      </div>
   </div></div>
   
-  <script src="js/core.js?v=202610182030"></script>
+  <script src="js/core.js?v=202611250800"></script>
   <script src="js/helpers.js?v=202610151700"></script>
   <script src="js/modais-helpers.js?v=202608261950"></script>
   <script src="js/utils-offline.js?v=202610171700"></script>
-  <script src="js/dashboard.js?v=202610231800"></script>
+  <script src="js/dashboard.js?v=202611211000"></script>
   <script src="js/os-planejadas.js?v=202610231800"></script>
   <script src="js/os-executadas.js?v=202608261950"></script>
   <script src="js/abertura-os.js?v=202610231800"></script>
-  <script src="js/inspecao.js?v=202608261950"></script>
+  <script src="js/inspecao.js?v=202611211000"></script>
   <script src="js/ativos.js?v=202608261950"></script>
   <script src="js/usuarios.js?v=202608261950"></script>
   <script src="js/preventiva.js?v=202608261950"></script>
+  <script src="js/planos-pm.js?v=202611250800"></script>
   <script src="js/racr.js?v=202608261950"></script>
   <script src="js/modulo-compras-solicitacao.js?v=202610171000"></script>
   <script src="js/modulo-compras-acompanhamento.js?v=202610171000"></script>
@@ -1055,6 +1068,7 @@ const NAV = [
       { id:'preventiva',             ic:'🔩', lbl:'Manutenção Preventiva'},      
     ]
   },
+  { id:'planos-pm',      ic:'🗂️', lbl:'Planos PM'            },
   { id:'solicitacao',    ic:'📣', lbl:'Solicitação de O.S.', dot:true },
   { id:'ativos',         ic:'🏭', lbl:'Ativos'                },
   { id:'usuarios',       ic:'👥', lbl:'Usuários'              },
@@ -1070,6 +1084,7 @@ const LBLS = {
   solicitacao:'Solicitação de O.S.', inspecao:'Inspeção Diária',
   ativos:'Ativos', usuarios:'Usuários', 'manuais-senhas':'Manuais e Senhas',
   preventiva:'PCM — Manutenção Preventiva',
+  'planos-pm':'PCM — Planos PM',
   'compras-solicitacao':'PCM — Solicitação de Compras',
   'compras-acompanhamento':'PCM — Acompanhamento de Compras'
 };
@@ -1078,9 +1093,8 @@ let _pcmOpen = true; // PCM submenu aberto por padrão
 
 function buildNav() {
   const nav = document.getElementById('sb-nav');
-  const ok  = ROLES[CU.tipo]?.menus || [];
   nav.innerHTML = '';
-  NAV.filter(n => ok.includes(n.id)).forEach(n => {
+  NAV.filter(n => podeMenu_(n.id)).forEach(n => {
     if (n.sub) {
       // Submenu group
       const grp = document.createElement('div');
@@ -1158,8 +1172,9 @@ function showPage(pid) {
   if (pid === 'solicitacao') { renderSol(); renderPhotoGrid('sol'); apiLoadAll(true).then(renderSol).catch(()=>showToast('Erro ao sincronizar Solicitações.','er')); }
   if (pid === 'ativos')      { renderAtivos();  apiLoadAll(true).then(renderAtivos).catch(()=>showToast('Erro ao sincronizar Ativos.','er')); }
   if (pid === 'usuarios')      renderUsuarios();
-  if (pid === 'inspecao')      { buildInsp(); apiLoadInspecoes().then(buildInsp).catch(()=>{}); }
+  if (pid === 'inspecao')      inspAbrirPagina_();
   if (pid === 'preventiva')    initPreventiva();
+  if (pid === 'planos-pm')     pmPlanosAbrir_(true);
   if (pid === 'analise-causa-raiz') { renderRACR(); apiLoadRacs().then(renderRACR).catch(()=>{}); }
   if (pid === 'manuais-senhas') { initManuaisSenhas(); apiLoadManuaisSenhas().then(renderMSLista).catch(()=>{}); }
   if (pid === 'abertura') {
@@ -1514,7 +1529,6 @@ function populateSalaFilter(id) {
 }
 
 function irParaCard(pageId) {
-  const ok = ROLES[CU.tipo]?.menus || [];
   let requiredId = pageId;
   let subEntry = null;
   if (!NAV.find(n => n.id === pageId)) {
@@ -1523,7 +1537,7 @@ function irParaCard(pageId) {
     }
   }
   if (subEntry && subEntry.admin && CU.tipo !== 'administracao') return;
-  if (!ok.includes(requiredId)) return; // sem permissão, clique não faz nada
+  if (!podeMenu_(requiredId)) return; // sem permissão, clique não faz nada
   showPage(pageId);
 }
 
