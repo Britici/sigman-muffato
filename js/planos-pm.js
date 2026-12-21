@@ -84,9 +84,10 @@ function pmElegiveis_(itens, ids, para) {
 }
 
 // Lista da tela de máquinas. maquinas = db.maquinas; filtro = { sala, busca, sit }.
-function pmFiltrarMaquinas_(maquinas, idx, filtro) {
-  const busca = pmNorm_(filtro.busca);
+function pmFiltrarMaquinas_(maquinas, idx, filtro, ocultos) {
+  const busca = pmNorm_(filtro.busca), oc = ocultos || {};
   return (maquinas || []).filter(m => {
+    if (Object.prototype.hasOwnProperty.call(oc, m.id) && !idx.porMaq[m.id]) return false;
     if (filtro.sala && m.sala !== filtro.sala) return false;
     if (busca && pmNorm_(m.nome + ' ' + (m.tag || '') + ' ' + m.sala).indexOf(busca) < 0) return false;
     const pl = idx.porMaq[m.id];
@@ -172,26 +173,27 @@ async function pmPlanosAbrir_(forcar) {
 function pmRender_() {
   const corpo = document.getElementById('pm-corpo');
   if (!corpo || !PM.idx) return;
-  const idx = PM.idx, maqs = db.maquinas || [];
+  const idx = PM.idx, ocultos = (PM.dados && PM.dados.ocultos) || {}, nOc = Object.keys(ocultos).length;
+  const maqs = (db.maquinas || []).filter(m => !Object.prototype.hasOwnProperty.call(ocultos, m.id) || idx.porMaq[m.id]);
   const comPlano = maqs.filter(m => idx.porMaq[m.id]).length;
   const aguardando = idx.modelos.reduce((s, m) => s + m.rev, 0), rascunhos = idx.modelos.reduce((s, m) => s + m.rasc, 0);
   const aba = (id, lbl) => `<button class="btn btn-sm ${PM.aba === id ? 'btn-p' : 'btn-gh'}" onclick="pmAba_('${id}')">${lbl}</button>`;
   corpo.innerHTML = `
     <div class="card" style="margin-bottom:14px">
       <div style="display:flex;gap:18px;flex-wrap:wrap;font-size:15px">
-        <div><strong>${comPlano}</strong> de ${maqs.length} máquinas com plano</div>
+        <div><strong>${comPlano}</strong> de ${maqs.length} ativos com plano${nOc ? ` <span style="color:var(--txt3);font-size:13px">(${nOc} oculto(s))</span>` : ''}</div>
         <div><strong>${rascunhos}</strong> itens em rascunho</div>
         <div><strong style="color:${aguardando ? 'var(--org)' : 'inherit'}">${aguardando}</strong> aguardando aprovação</div>
       </div>
     </div>
-    <div style="display:flex;gap:8px;margin-bottom:14px">${aba('maquinas', '🏭 Máquinas')}${aba('modelos', '📋 Modelos e itens')}</div>
+    <div style="display:flex;gap:8px;margin-bottom:14px">${aba('maquinas', '🏭 Ativos')}${aba('modelos', '📋 Modelos e itens')}</div>
     <div id="pm-aba"></div>`;
   if (PM.aba === 'modelos') pmRenderModelos_(); else pmRenderMaquinas_();
 }
 
 function pmAba_(a) { PM.aba = a; pmRender_(); }
 
-// ── Aba Máquinas ────────────────────────────────────────────────────────────
+// ── Aba Ativos ────────────────────────────────────────────────────────────
 function pmRenderMaquinas_() {
   const el = document.getElementById('pm-aba');
   if (!el) return;
@@ -207,6 +209,7 @@ function pmRenderMaquinas_() {
           <option value="semitens"${f.sit === 'semitens' ? ' selected' : ''}>Com plano, sem itens aprovados</option></select></div>
         <div class="fg"><label>Buscar</label><input type="text" id="pm-f-busca" placeholder="nome ou tag" value="${_esc(f.busca)}" oninput="pmFiltrar_(true)"></div>
       </div>
+
     </div>
     <div id="pm-lista-maq"></div>`;
   pmListaMaquinas_();
@@ -220,8 +223,10 @@ function pmFiltrar_(soBusca) {
 function pmListaMaquinas_() {
   const el = document.getElementById('pm-lista-maq');
   if (!el) return;
-  const idx = PM.idx, lista = pmFiltrarMaquinas_(db.maquinas || [], idx, PM.filtro);
-  if (!lista.length) { el.innerHTML = '<div class="empty"><p>Nenhuma máquina encontrada.</p></div>'; return; }
+  const oc = (PM.dados && PM.dados.ocultos) || {};
+  const idx = PM.idx, lista = pmFiltrarMaquinas_(db.maquinas || [], idx, PM.filtro, (PM.dados && PM.dados.ocultos) || {});
+  const ocultosHtml = pmOcultosHtml_(oc, idx);
+  if (!lista.length) { el.innerHTML = '<div class="empty"><p>Nenhum ativo encontrado.</p></div>' + ocultosHtml; return; }
   const porSala = {};
   lista.forEach(m => { (porSala[m.sala] = porSala[m.sala] || []).push(m); });
   el.innerHTML = Object.keys(porSala).sort((a, b) => a.localeCompare(b, 'pt-BR')).map(sala => `
@@ -240,10 +245,23 @@ function pmListaMaquinas_() {
           <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">${chips} ${aviso}</div>
           <div style="display:flex;gap:6px">
             <button class="btn btn-sm btn-gh" data-mid="${_esc(m.id)}" onclick="pmAbrirPlano_(this.dataset.mid)">${pl ? '✎ Plano' : '＋ Montar'}</button>
+            ${!pl ? `<button class="btn btn-sm btn-gh" data-mid="${_esc(m.id)}" onclick="pmaOcultar_(this.dataset.mid)" title="Ocultar desta lista (ex.: manutenção predial)">🚫 Ocultar</button>` : ''}
             ${pl ? `<button class="btn btn-sm btn-gh" data-mid="${_esc(m.id)}" onclick="pmAbrirCopia_(this.dataset.mid)">⧉ Copiar</button>` : ''}
           </div></div>`;
       }).join('')}
-    </div>`).join('');
+    </div>`).join('') + ocultosHtml;
+}
+// Ativos ocultos: sempre no fim da lista, cada um com “Mostrar”.
+function pmOcultosHtml_(oc, idx) {
+  const hid = (db.maquinas || []).filter(m => Object.prototype.hasOwnProperty.call(oc, m.id) && !idx.porMaq[m.id])
+    .sort((a, b) => String(a.nome).localeCompare(String(b.nome), 'pt-BR'));
+  if (!hid.length) return '';
+  return `<div style="margin-top:24px;padding-top:8px;border-top:2px solid var(--bord)">
+    <div style="font-size:13px;font-weight:700;color:var(--txt3);text-transform:uppercase;letter-spacing:1px;padding:6px 0;display:flex;justify-content:space-between"><span>🚫 Ativos ocultos</span><span style="font-weight:400">${hid.length}</span></div>
+    ${hid.map(m => `<div class="edit-row" style="align-items:center;gap:10px;flex-wrap:wrap;opacity:.8">
+      <div style="flex:1;min-width:180px"><div style="font-size:15px">${_esc(m.nome)}${m.tag ? ` <span style="font-size:12px;color:var(--txt3)">${_esc(m.tag)}</span>` : ''}</div>
+      <div style="font-size:13px;color:var(--txt3)">${_esc(m.sala || '')}${oc[m.id].motivo ? ' · ' + _esc(oc[m.id].motivo) : ''}</div></div>
+      <button class="btn btn-sm btn-gh" data-mid="${_esc(m.id)}" onclick="pmaMostrar_(this.dataset.mid)">👁 Mostrar novamente</button></div>`).join('')}</div>`;
 }
 
 // ── Modal: plano da máquina ─────────────────────────────────────────────────
@@ -262,7 +280,7 @@ function pmAbrirPlano_(id) {
   const nomes = PM.idx.modelos.map(x => `<option value="${_esc(x.nome)}">`).join('');
   pmModal_('m-pm-plano', 'Plano — ' + _esc(m.nome), `
     <div style="font-size:14px;color:var(--txt3);margin-bottom:12px">${_esc(m.sala)}${m.tag ? ' · ' + _esc(m.tag) : ''}</div>
-    <div class="fg"><label>Modelo de itens (máquinas iguais usam o mesmo)</label>
+    <div class="fg"><label>Modelo de itens (ativos iguais usam o mesmo)</label>
       <input type="text" id="pm-p-modelo" list="pm-dl-modelos" maxlength="60" value="${_esc(modelo)}" placeholder="ex.: TFS ULMA">
       <datalist id="pm-dl-modelos">${nomes}</datalist></div>
     <div style="font-size:14px;color:var(--txt3);margin:6px 0">Marque as frequências e a data da primeira. O dia da semana da primeira data vale para todas as O.S. daquela frequência. Na mesma data, a maior frequência cobre as menores.</div>
@@ -330,8 +348,8 @@ function pmAbrirCopia_(id) {
     <div style="font-size:14px;color:var(--txt3);margin-bottom:10px">As datas mantêm a mesma distância entre as frequências do plano de origem. Modelo: ${_esc(pl.modelo || '—')}.</div>
     <div class="fg-row">
       <div class="fg"><label>Primeira data</label><input type="date" id="pm-c-prim" value="${_esc(pmProxSegunda_(pmHoje_()))}"></div>
-      <div class="fg"><label>Escalonar (dias úteis entre máquinas)</label><select id="pm-c-passo">
-        <option value="0">0 — todas na mesma data</option><option value="1" selected>1 — uma máquina por dia útil</option>
+      <div class="fg"><label>Escalonar (dias úteis entre ativos)</label><select id="pm-c-passo">
+        <option value="0">0 — todas na mesma data</option><option value="1" selected>1 — um ativo por dia útil</option>
         <option value="2">2</option><option value="3">3</option><option value="5">5</option></select></div>
     </div>
     <div class="fg"><label>Frequências a copiar</label><div style="display:flex;gap:14px;flex-wrap:wrap">${freqsOrig.map(f => `<label style="display:flex;gap:6px;align-items:center;font-size:15px"><input type="checkbox" class="pm-c-fq" value="${f}" checked style="${PM_CHK}"> ${PM_FREQ_NOME[f]}</label>`).join('')}</div></div>
@@ -368,7 +386,7 @@ function pmCopiaFiltro_() {
   el.innerHTML = vis.length ? vis.map(v => `<label style="display:flex;gap:10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--bord);font-size:15px;${v.bloqueada ? 'opacity:.5' : ''}">
       <input type="checkbox" data-mid="${_esc(v.m.id)}" ${c.sel.has(v.m.id) ? 'checked' : ''} ${v.bloqueada ? 'disabled' : ''} onchange="pmCopiaToggle_(this)" style="width:18px;height:18px">
       <span>${_esc(v.m.nome)}${v.m.tag ? ' <span style="font-size:12px;color:var(--txt3)">' + _esc(v.m.tag) + '</span>' : ''}${v.tem ? ' <span class="badge b-pen">já tem plano</span>' : ''}</span></label>`).join('')
-    : '<div style="padding:10px;color:var(--txt3)">Nenhuma máquina.</div>';
+    : '<div style="padding:10px;color:var(--txt3)">Nenhum ativo.</div>';
   pmCopiaCont_();
 }
 function pmCopiaToggle_(cb) { if (cb.checked) PM.copia.sel.add(cb.dataset.mid); else PM.copia.sel.delete(cb.dataset.mid); pmCopiaCont_(); }
@@ -377,24 +395,24 @@ function pmCopiaMarcar_(on) {
   if (!on) c.sel.clear(); else pmCopiaVisiveis_().forEach(v => { if (!v.bloqueada) c.sel.add(v.m.id); });
   pmCopiaFiltro_();
 }
-function pmCopiaCont_() { const e = document.getElementById('pm-c-cont'); if (e) e.textContent = PM.copia.sel.size + ' máquina(s) selecionada(s)'; }
+function pmCopiaCont_() { const e = document.getElementById('pm-c-cont'); if (e) e.textContent = PM.copia.sel.size + ' ativo(s) selecionado(s)'; }
 
 async function pmExecutarCopia_() {
   const c = PM.copia; if (!c) return;
   const prim = document.getElementById('pm-c-prim').value;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(prim)) { pmToast_('Informe a primeira data.', 'war'); return; }
-  if (!c.sel.size) { pmToast_('Marque ao menos uma máquina.', 'war'); return; }
+  if (!c.sel.size) { pmToast_('Marque ao menos um ativo.', 'war'); return; }
   const freqs = [...document.querySelectorAll('.pm-c-fq:checked')].map(e => e.value);
   if (!freqs.length) { pmToast_('Marque ao menos uma frequência.', 'war'); return; }
   const modelo = document.getElementById('pm-c-modelo').value.replace(/\s+/g, ' ').trim();
   const body = { action: 'pmCopiarPlano', de_maquina: c.origem, para_maquinas: [...c.sel], primeira: prim, passo_dias_uteis: Number(document.getElementById('pm-c-passo').value),
                  freqs, sobrescrever: document.getElementById('pm-c-sobre').checked };
   if (modelo) body.modelo = modelo;
-  if (!confirm('Copiar o plano para ' + c.sel.size + ' máquina(s)?')) return;
+  if (!confirm('Copiar o plano para ' + c.sel.size + ' ativo(s)?')) return;
   const r = await pmChamar_(body);
   if (!r || !r.ok) return;
   pmFechar_('m-pm-copia');
-  pmToast_(`Plano copiado para ${(r.copiadas || []).length} máquina(s)` + ((r.pulados || []).length ? `; ${r.pulados.length} já tinha(m) plano e foi(ram) pulada(s).` : '.'), 'ok', 7000);
+  pmToast_(`Plano copiado para ${(r.copiadas || []).length} ativo(s)` + ((r.pulados || []).length ? `; ${r.pulados.length} já tinha(m) plano e foi(ram) pulada(s).` : '.'), 'ok', 7000);
   (r.avisos || []).slice(0, 3).forEach(a => pmToast_(a, 'war', 7000));
   if (r.itens && r.itens.aprovados === 0) pmToast_('O modelo “' + r.modelo + '” ainda não tem itens aprovados.', 'war', 9000);
   if (await pmRecarregar_()) pmRender_();
@@ -404,15 +422,63 @@ async function pmExecutarCopia_() {
 function pmRenderModelos_() {
   const el = document.getElementById('pm-aba'); if (!el) return;
   const mods = PM.idx.modelos;
-  el.innerHTML = `<div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button class="btn btn-sm btn-p" onclick="pmNovoModelo_()">＋ Novo modelo</button></div>` +
+  el.innerHTML = `<div style="display:flex;justify-content:flex-end;margin-bottom:10px">${pmaSuper_() ? '<button class="btn btn-sm btn-gh" style="margin-right:8px" onclick="pmaLiberacaoAbrir_()">🔒 Liberação das preventivas</button>' : ''}<button class="btn btn-sm btn-gh" style="margin-right:8px" onclick="pmImportarAbrir_()">📥 Importar do Sheets</button><button class="btn btn-sm btn-p" onclick="pmNovoModelo_()">＋ Novo modelo</button></div>` +
     (mods.length ? mods.map(m => `<div class="edit-row" style="align-items:center;gap:10px;flex-wrap:wrap">
       <div style="flex:1;min-width:180px"><div style="font-size:15px;font-weight:500">${_esc(m.nome)}</div>
-        <div style="font-size:13px;color:var(--txt3)">${Object.keys(m.maqs).length} máquina(s) · ${m.ativos} iten(s) ativo(s)</div></div>
+        <div style="font-size:13px;color:var(--txt3)">${Object.keys(m.maqs).length} ativo(s) · ${m.ativos} iten(s) ativo(s)</div></div>
       <div style="display:flex;gap:4px;flex-wrap:wrap">
         ${m.rasc ? `<span class="badge b-pen">${m.rasc} rascunho</span>` : ''}${m.rev ? `<span class="badge b-pre">${m.rev} em revisão</span>` : ''}${m.aprov ? `<span class="badge b-mel">${m.aprov} aprovado(s)</span>` : ''}
         ${!m.ativos ? '<span class="badge b-pen">sem itens</span>' : ''}</div>
       <button class="btn btn-sm btn-gh" data-k="${_esc(m.key)}" onclick="pmAbrirModelo_(this.dataset.k)">Abrir itens</button></div>`).join('')
-      : '<div class="empty"><p>Nenhum modelo ainda. Crie um novo ou monte o plano de uma máquina.</p></div>');
+      : '<div class="empty"><p>Nenhum modelo ainda. Crie um novo ou monte o plano de um ativo.</p></div>');
+}
+
+// ── Importar modelos do Google Sheets (pmImportarApp: prévia → importar) ──
+function pmImpKey_(s) { return pmNorm_(s).replace(/[^a-z0-9]+/g, ' ').trim(); }
+PM.imp = { planilha: '', aba: 'Itens', prev: null, sel: new Set() };
+function pmImpHtml_() {
+  const I = PM.imp, r = I.prev;
+  let h = `<div style="font-size:13px;color:var(--txt2);margin-bottom:8px">Cole o link da planilha do Google Sheets (compartilhada com a conta do sistema). Itens novos entram como <b>Rascunho</b>; item que mudou volta para Rascunho; "APAGAR" na Obs_PCM desativa o item.</div>
+    <input id="pmi-url" style="width:100%;margin-bottom:6px" placeholder="Link ou ID da planilha" value="${_esc(I.planilha)}">
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px"><label style="font-size:13px">Aba <input id="pmi-aba" style="width:120px" value="${_esc(I.aba)}"></label>
+    <button class="btn btn-sm btn-gh" onclick="pmImportarPrevia_()">Prévia</button></div>`;
+  if (r) {
+    const x = r.resumo, err = new Set((x.modelosComErro || []).map(pmImpKey_));
+    h += `<div style="font-size:13px;margin-bottom:6px">${r.previa ? 'PRÉVIA (nada gravado)' : '<b>IMPORTADO</b>'}: <b>${x.novos}</b> novo(s) · <b>${x.atualizar}</b> alterado(s) (${x.voltamRascunho} voltam p/ Rascunho) · <b>${x.apagar}</b> a desativar · ${x.iguais} iguais · ${x.ignoradas} duplicado(s) ignorado(s)</div>`;
+    (x.avisosGlobais || []).forEach(m => { h += `<div style="color:var(--red);font-size:13px">⚠ ${_esc(m)}</div>`; });
+    if (x.erros.length) h += `<div style="color:var(--red);font-size:13px;margin:4px 0">Erros (o modelo inteiro fica de fora):</div><div style="max-height:110px;overflow:auto;font-size:12px">${x.erros.map(e => `linha ${e.linha} ${_esc(e.id)}: ${_esc(e.motivo)}`).join('<br>')}</div>`;
+    if (r.previa) {
+      h += `<div style="font-weight:700;margin:10px 0 4px">Modelos a importar</div><div style="max-height:180px;overflow:auto">` +
+        r.modelos.map((m, i) => { const bad = err.has(pmImpKey_(m.nome));
+          return `<label style="display:block;font-size:14px"><input type="checkbox" ${bad ? 'disabled' : ''} ${I.sel.has(m.nome) ? 'checked' : ''} onchange="pmImpSel_(${i},this.checked)"> ${_esc(m.nome)} <span style="color:var(--txt3)">(${m.itens} itens${bad ? ' · com erro' : ''})</span></label>`; }).join('') + `</div>
+        <div style="margin-top:12px"><button class="btn btn-p" onclick="pmImportarReal_()">Importar selecionados</button></div>`;
+    }
+  }
+  return h;
+}
+function pmImpSel_(i, on) { const m = PM.imp.prev.modelos[i]; if (on) PM.imp.sel.add(m.nome); else PM.imp.sel.delete(m.nome); }
+function pmImportarAbrir_() { PM.imp.prev = null; PM.imp.sel = new Set(); pmImpRender_(); }
+function pmImpRender_() { pmModal_('pmi-modal', 'Importar modelos do Sheets', '<div id="pmi-corpo">' + pmImpHtml_() + '</div>', 640); }
+function pmImpLer_() { const u = document.getElementById('pmi-url'), a = document.getElementById('pmi-aba'); if (u) PM.imp.planilha = u.value.trim(); if (a) PM.imp.aba = a.value.trim() || 'Itens'; }
+async function pmImportarPrevia_() {
+  pmImpLer_();
+  const r = await pmChamar_({ action: 'pmImportarApp', planilha: PM.imp.planilha, aba: PM.imp.aba, real: false });
+  if (!r || !r.ok) return;
+  PM.imp.prev = r; PM.imp.sel = new Set();
+  const err = new Set((r.resumo.modelosComErro || []).map(pmImpKey_));
+  r.modelos.forEach(m => { if (!err.has(pmImpKey_(m.nome))) PM.imp.sel.add(m.nome); });
+  pmImpRender_();
+}
+async function pmImportarReal_() {
+  pmImpLer_();
+  const mods = [...PM.imp.sel];
+  if (!mods.length) { pmToast_('Marque ao menos um modelo.', 'war'); return; }
+  if (!confirm('Importar ' + mods.length + ' modelo(s)? Itens novos entram como Rascunho.')) return;
+  const r = await pmChamar_({ action: 'pmImportarApp', planilha: PM.imp.planilha, aba: PM.imp.aba, modelos: mods, real: true });
+  if (!r || !r.ok) return;
+  PM.imp.prev = r; pmImpRender_();
+  pmToast_('Importação concluída.', 'ok');
+  if (await pmRecarregar_()) pmRender_();
 }
 
 function pmNovoModelo_() {
@@ -447,6 +513,7 @@ function pmModeloModal_() {
       <button class="btn btn-sm btn-gh" onclick="pmModeloSelTodos_(false)">Limpar</button>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+      <button class="btn btn-sm btn-gh" onclick="pmaImprimirModelo_()">🖨 Imprimir modelo</button>
       <button class="btn btn-sm btn-gh" onclick="pmMudarStatus_('Em revisao')">➜ Enviar p/ revisão</button>
       <button class="btn btn-sm btn-p" onclick="pmMudarStatus_('Aprovado')">✔ Aprovar</button>
       <button class="btn btn-sm btn-gh" onclick="pmMudarStatus_('Rascunho')">↩ Devolver p/ rascunho</button>
@@ -467,7 +534,14 @@ function pmModeloModal_() {
       <div class="fg" style="margin-top:10px"><label>Modelo de origem</label><select id="pm-k-de"><option value="">Selecione…</option>${outros.map(x => `<option value="${_esc(x.nome)}">${_esc(x.nome)} (${x.ativos})</option>`).join('')}</select></div>
       <div class="fg"><label>Frequências</label><div style="display:flex;gap:14px;flex-wrap:wrap">${PM_FREQS.map(f => `<label style="display:flex;gap:6px;align-items:center;font-size:15px"><input type="checkbox" class="pm-k-fq" value="${f}" checked style="${PM_CHK}"> ${PM_FREQ_NOME[f]}</label>`).join('')}</div></div>
       <button class="btn btn-sm btn-p" onclick="pmCopiarItens_()">Copiar como rascunho</button>
-    </details>`, 820);
+    </details>
+    ${pmaSuper_() ? `<div style="margin-top:14px;padding:10px;border:1px dashed var(--red);border-radius:var(--rs)">
+      <div style="font-size:13px;font-weight:700;margin-bottom:6px">🔒 Somente administrador (admin)</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-sm btn-gh" onclick="pmaPedir_('limpar_testes')">🧹 Limpar testes de execução</button>
+        <button class="btn btn-sm btn-gh" onclick="pmaRenomear_()">✏ Renomear modelo</button>
+        <button class="btn btn-sm btn-gh" onclick="pmaPedir_('apagar_modelo', PM.modelo.nome)">🗑 Apagar itens deste modelo</button>
+        <button class="btn btn-sm btn-gh" onclick="pmaLiberacaoAbrir_()">🚀 Liberação das preventivas</button></div></div>` : ''}`, 820);
   document.getElementById('pm-m-fst').value = PM.filtroStatus;
   document.getElementById('pm-m-inat').checked = PM.mostrarInativos;
   pmModeloLista_();

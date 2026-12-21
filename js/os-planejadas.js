@@ -7,13 +7,9 @@ var planSort = { col: 'numero', dir: 'desc' };
 var solSort  = { col: 'crit', dir: 'asc' }; // aba Solicitações (Planejadas): padrão = mais crítico primeiro
 var solPgSort = { col: 'numero', dir: 'desc' }; // tela Solicitação de O.S.: padrão = mais recente primeiro
 
-// ── Abas Preventivas / Outras + geração manual ───────────────────────
-// Preventivas = Tipo 'Preventiva' (criadas pelo backend). A geração diária
-// é do servidor; aqui o PCM vê o que vence hoje e pode gerar à mão.
+// ── Abas Preventivas / Outras / Solicitações ─────────────────────────
+// Preventivas = Tipo 'Preventiva'. O painel da aba mostra os vencimentos dos Planos de Manutenção (só leitura).
 var planAba = 'outras'; // 'preventivas' | 'outras' | 'solicitacoes'
-var planPrev = null;     // último retorno de previewPreventivas
-var planPrevMsg = '';    // resultado da última geração manual
-var _prevBusy = false;
 
 function _escPl(s) {
   return String(s === null || s === undefined ? '' : s)
@@ -24,11 +20,6 @@ function _qtdPl(x) { return Array.isArray(x) ? x.length : (Number(x) || 0); }
 
 function ehPreventivaPl_(p) { return p.tipo === 'Preventiva'; }
 
-// Só Administração (único perfil com o menu PCM). O servidor NÃO checa perfil:
-// isto só esconde o botão.
-function podeGerarPreventivas() {
-  return !!(typeof CU !== 'undefined' && CU && CU.tipo === 'administracao');
-}
 
 function filtrarPlan_() {
   const tx  = (v('fp-tx') || '').toLowerCase();
@@ -263,93 +254,88 @@ function renderSolPanel_() {
   if (elC) elC.innerHTML = solTabelaHtml_(filtrarSol_(true),  false, 'Nenhuma solicitação concluída.');
 }
 
+// ── Preventivas: vencimentos vindos dos Planos de Manutenção (motor de PM, SÓ LEITURA) ──
+// Sem botões de verificar/gerar: a lista carrega ao abrir a aba e se atualiza sozinha (no máx. 1x por minuto).
+// A geração das O.S. a partir dos planos ainda não está ligada.
+async function pmGerarOSAgora_() {
+  const r = await apiPost({ action: 'pmGerarOS' }, true);
+  if (!r || !r.ok) { showToast('Não foi possível gerar: ' + ((r && (r.error || r.code)) || 'sem resposta do servidor'), 'er', 7000); return; }
+  showToast(r.criadas ? (r.criadas + ' O.S. de preventiva criada(s)' + (r.restantes ? ' (restam ' + r.restantes + ': gere de novo)' : '') + '.') : 'Nenhuma O.S. nova: tudo já está gerado.', 'ok', 6000);
+  pmPrev = null; pmPrevTs = 0;
+  try { await apiLoadAll(true, true); } catch (e) {}
+  if (typeof renderPlan === 'function') renderPlan();
+  renderPrevPanel_();
+}
+var pmPrev = null;        // último retorno de pmPrevisao
+var pmPrevBusy = false;
+var pmPrevTs = 0;         // quando carregou (ou falhou) pela última vez
+var PM_PREV_TTL_MS = 60000;
+var PM_PREV_SIT = { atrasada: 'Atrasada', vencida: 'Vencida (na tolerância)', a_vencer: 'A vencer', absorvida: 'Incluída em plano maior' };
+var PM_PREV_FREQ = { Q: 'Quinzenal', M: 'Mensal', T: 'Trimestral', S: 'Semestral', A: 'Anual' };
+
+async function carregarPrevPM_() {
+  if (pmPrevBusy) return;
+  if (pmPrev && (Date.now() - pmPrevTs) < PM_PREV_TTL_MS) return;
+  pmPrevBusy = true;
+  try {
+    const r = await apiGet({ action: 'pmPrevisao', antecedencia: 7 });
+    pmPrev = r || { ok: false, error: 'Sem resposta do servidor.' };
+  } catch (e) {
+    pmPrev = { ok: false, error: 'Falha ao consultar o servidor.' };
+  } finally {
+    pmPrevTs = Date.now();
+    pmPrevBusy = false;
+    renderPrevPanel_();
+  }
+}
+
 function renderPrevPanel_() {
   const el = document.getElementById('plan-prev-panel');
   if (!el) return;
   el.style.display = planAba === 'preventivas' ? 'block' : 'none';
   if (planAba !== 'preventivas') return;
+  if (!pmPrev || (Date.now() - pmPrevTs) >= PM_PREV_TTL_MS) carregarPrevPM_();
 
-  const pode  = podeGerarPreventivas();
-  const prev  = planPrev;
-  const total = prev && prev.ok ? (prev.totalASerGerado || 0) : 0;
+  const pcm = (typeof ehPCM_ === 'function' && typeof CU !== 'undefined' && ehPCM_(CU));
+  const link = pcm
+    ? '<span><button class="btn btn-sm btn-gh" onclick="pmGerarOSAgora_()">Gerar O.S. agora</button> <button class="btn btn-sm btn-gh" onclick="showPage(\'planos-pm\')">Abrir Manutenção Preventiva</button></span>' : '';
+  const cab = '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-bottom:10px">' +
+    '<strong>Vencimentos da Manutenção Preventiva</strong> <span style="font-size:12px;color:var(--txt2)">(clique na linha para abrir o plano)</span>' + link + '</div>';
   let corpo = '';
-
-  if (_prevBusy) {
-    corpo = '<div style="color:var(--txt2)">Consultando o servidor… pode levar até 1 minuto.</div>';
-  } else if (prev && !prev.ok) {
-    corpo = '<div style="color:var(--red)">Erro: ' + _escPl(prev.error || 'sem resposta do servidor') + '</div>';
-  } else if (prev) {
-    const itens = prev.itens || [];
+  const r = pmPrev;
+  if (!r) {
+    corpo = '<div style="color:var(--txt2)">Consultando o servidor…</div>';
+  } else if (!r.ok) {
+    corpo = '<div style="color:var(--red)">Erro: ' + _escPl(r.error || 'sem resposta do servidor') + '</div>';
+  } else if (!r.planosAtivos) {
+    corpo = '<div style="color:var(--txt2)">Nenhum plano ativo ainda. Os planos dos ativos são criados em PCM → Manutenção Preventiva.</div>';
+  } else {
+    const s = r.resumo || {};
+    const chip = (t, n) => '<span style="margin-right:14px"><strong>' + (Number(n) || 0) + '</strong> ' + t + '</span>';
+    corpo = '<div style="margin-bottom:8px;font-size:13px">' + chip('atrasada(s)', s.atrasada) + chip('vencida(s)', s.vencida) +
+      chip('a vencer em ' + (Number(r.antecedencia) || 0) + ' dia(s)', s.a_vencer) + chip('incluída(s) em plano maior', s.absorvida) +
+      '<span style="color:var(--txt2)">' + (Number(r.planosAtivos) || 0) + ' plano(s) ativo(s)</span></div>';
+    const itens = r.itens || [];
     const MAX = 40;
-    corpo = '<div style="margin-bottom:6px"><strong>' + total + '</strong> O.S. a gerar hoje</div>';
     if (itens.length) {
-      corpo += '<div style="max-height:220px;overflow:auto"><table style="width:100%;font-size:13px"><thead><tr>' +
-        '<th style="text-align:left">Sala</th><th style="text-align:left">Máquina</th><th style="text-align:left">Tag</th>' +
-        '<th style="text-align:left">Periodicidade</th><th style="text-align:left">Prazo</th></tr></thead><tbody>' +
-        itens.slice(0, MAX).map(i => '<tr><td>' + _escPl(i.sala) + '</td><td>' + _escPl(i.maquina) + '</td><td>' +
-          _escPl(i.tag) + '</td><td>' + _escPl(i.periodicidade) + '</td><td>' + _escPl(fd(i.prazoLimite)) + '</td></tr>').join('') +
+      corpo += '<div style="max-height:260px;overflow:auto"><table style="width:100%;font-size:13px"><thead><tr>' +
+        '<th style="text-align:left">O.S.</th><th style="text-align:left">Situação</th><th style="text-align:left">Sala</th><th style="text-align:left">Ativo</th>' +
+        '<th style="text-align:left">Tag</th><th style="text-align:left">Frequência</th><th style="text-align:left">Vencimento</th><th style="text-align:left">Tolerância até</th></tr></thead><tbody>' +
+        itens.slice(0, MAX).map(i => '<tr' + (i.situacao !== 'absorvida' && typeof pmcAbrir_ === 'function' ? ' style="cursor:pointer" title="Abrir o plano" onclick="pmcAbrir_(\'' + _escPl(i.chave) + '\')"' : '') + '><td>' + _escPl((((typeof db !== 'undefined' && db.planejadas) || []).find(p => p.pmChave === i.chave) || {}).numero || '—') + '</td><td>' + _escPl(PM_PREV_SIT[i.situacao] || i.situacao) + '</td><td>' + _escPl(i.sala) + '</td><td>' + _escPl(i.maquina) +
+          '</td><td>' + _escPl(i.tag) + '</td><td>' + _escPl(PM_PREV_FREQ[i.freq] || i.freq) + '</td><td>' + _escPl(fd(i.venc)) + '</td><td>' + _escPl(fd(i.tolAte)) + '</td></tr>').join('') +
         '</tbody></table></div>';
       if (itens.length > MAX) corpo += '<div style="color:var(--txt2);font-size:12px;margin-top:4px">+ ' + (itens.length - MAX) + ' não listadas</div>';
+    } else {
+      corpo += '<div style="color:var(--txt2)">Nada vencendo no período.</div>';
     }
-    if (prev.semReferencia) {
-      corpo += '<div style="color:var(--txt2);font-size:12px;margin-top:6px">' + prev.semReferencia +
-        ' máquina(s) ainda sem data de agendamento (entram na agenda na próxima geração).</div>';
-    }
-  } else {
-    corpo = '<div style="color:var(--txt2)">Clique em “Verificar vencimentos” para ver o que vence hoje.</div>';
+    if (r.truncado) corpo += '<div style="color:var(--txt2);font-size:12px;margin-top:4px">Lista cortada pelo servidor (muitos itens).</div>';
+    if ((r.avisos || []).length) corpo += '<div style="color:var(--txt2);font-size:12px;margin-top:6px">' + r.avisos.length + ' aviso(s) nos planos: veja em Manutenção Preventiva.</div>';
   }
-
-  el.innerHTML =
-    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">' +
-      '<button class="btn btn-sm btn-gh" onclick="verificarPreventivas()"' + (_prevBusy ? ' disabled' : '') + '>Verificar vencimentos</button>' +
-      (pode ? '<button class="btn btn-sm btn-g" onclick="gerarPreventivasAgora()"' + ((_prevBusy || total <= 0) ? ' disabled' : '') + '>Gerar agora</button>' : '') +
-      (!pode ? '<span style="color:var(--txt2);font-size:12px">Geração manual: somente Administração.</span>' : '') +
-    '</div>' + corpo +
-    (planPrevMsg ? '<div style="margin-top:8px;font-size:13px">' + _escPl(planPrevMsg) + '</div>' : '');
+  corpo += '<div style="color:var(--txt2);font-size:12px;margin-top:8px">Só consulta: a geração das O.S. a partir dos planos ainda não está ativa.</div>';
+  el.innerHTML = cab + corpo;
 }
 
-async function verificarPreventivas() {
-  if (_prevBusy) return;
-  _prevBusy = true; planPrevMsg = ''; renderPrevPanel_();
-  try {
-    const r = await apiGet({ action: 'previewPreventivas' });
-    planPrev = r || { ok: false, error: 'Sem resposta do servidor.' };
-  } finally {
-    _prevBusy = false; renderPrevPanel_();
-  }
-}
 
-async function gerarPreventivasAgora() {
-  if (!podeGerarPreventivas()) { showToast('Somente Administração pode gerar preventivas.', 'er'); return; }
-  if (_prevBusy) return;
-  const total = planPrev && planPrev.ok ? (planPrev.totalASerGerado || 0) : 0;
-  if (total <= 0) { showToast('Verifique os vencimentos antes de gerar.', 'war'); return; }
-  if (!confirm('Gerar ' + total + ' O.S. preventiva(s) agora?')) return;
-
-  _prevBusy = true; planPrevMsg = ''; renderPrevPanel_();
-  let res = null;
-  try {
-    // noQueueOnFail: não reenviar sozinho depois (evita gerar em duplicidade)
-    res = await apiPost({ action: 'gerarPreventivasManual', usuario: (CU && CU.nome) || '' }, true);
-  } finally {
-    _prevBusy = false;
-  }
-  planPrev = null;
-  if (res && res.ok) {
-    const nC = _qtdPl(res.criadas), nF = _qtdPl(res.falhas);
-    planPrevMsg = 'Geradas: ' + nC + (nF ? ' · Falhas: ' + nF + ' (tentam de novo na próxima geração)' : '') +
-      (res.agendadas ? ' · Máquinas agendadas: ' + res.agendadas : '');
-    showToast(planPrevMsg);
-  } else if (res) {
-    planPrevMsg = 'Erro do servidor: ' + (res.error || 'desconhecido');
-    showToast(planPrevMsg, 'er');
-  } else {
-    planPrevMsg = 'Sem resposta do servidor. A geração pode ter sido concluída: confira a lista e use “Verificar vencimentos” antes de tentar de novo.';
-    showToast('Sem resposta do servidor. Confira a lista antes de repetir.', 'war');
-  }
-  await apiLoadAll(true, true);
-  renderPlan();
-}
 
 function sortPlan(col) {
   if (planSort.col === col) {
@@ -409,10 +395,10 @@ function renderPlan() {
     <td style="font-family:var(--fm);font-size:13px;color:${p.prazo<t&&p.status!=='Concluída'?'var(--red)':'var(--txt)'}">${_esc(fd(p.prazo))}</td>
     <td>${stBadge(p.status)}</td>
     <td><div style="display:flex;gap:4px;flex-wrap:nowrap;align-items:center">
-      ${p.status!=='Concluída'?`<button class="btn btn-sm btn-g" onclick="abrirConcluir('${_escAttr(p.numero)}','plan')">Concluir</button>`:''}
-      ${podeEditar(p.criadoEm)?`<button class="btn btn-sm btn-gh" onclick="editarPlan('${_escAttr(p.numero)}')">✎ Editar</button>`:''}
+      ${p.status!=='Concluída'?(p.pmChave?`<button class="btn btn-sm btn-g" onclick="pmcAbrir_('${_escAttr(p.pmChave)}')">📋 Plano</button>`:`<button class="btn btn-sm btn-g" onclick="abrirConcluir('${_escAttr(p.numero)}','plan')">Concluir</button>`):''}
+      ${podeEditar(p.criadoEm)&&!p.pmChave?`<button class="btn btn-sm btn-gh" onclick="editarPlan('${_escAttr(p.numero)}')">✎ Editar</button>`:''}
       <button class="btn btn-sm btn-gh" onclick="verDet('${_escAttr(p.numero)}','pl')">Ver</button>
-      ${podeEditar(p.criadoEm)?`<button class="btn btn-d" onclick="delPlan('${_escAttr(p.numero)}')">✕</button>`:''}
+      ${podeEditar(p.criadoEm)&&!p.pmChave?`<button class="btn btn-d" onclick="delPlan('${_escAttr(p.numero)}')">✕</button>`:''}
     </div></td>
   </tr>`;
   };

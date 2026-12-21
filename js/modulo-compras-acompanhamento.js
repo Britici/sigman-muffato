@@ -13,17 +13,18 @@ if (!document.getElementById(CSS_ID)) {
   const s = document.createElement('style');
   s.id = CSS_ID;
   s.textContent = `
-.cac-wrap{padding:20px;font-family:inherit}
+.cac-wrap{padding:0;font-family:inherit}
 /* ── Card de Prazos ── */
 .cac-prazos-card{
   background:var(--surf2);border:1px solid var(--bord);
-  border-radius:var(--rs);margin-bottom:16px;overflow:hidden}
+  border-radius:var(--r);margin-bottom:12px;overflow:hidden}
+.cac-prazos-card summary::-webkit-details-marker{display:none}
 .cac-prazos-toggle{
   display:flex;align-items:center;justify-content:space-between;
   padding:11px 16px;user-select:none;
   font-size:.8rem;font-weight:700;font-variant:small-caps;color:var(--txt2);
   text-transform:uppercase;letter-spacing:.07em}
-.cac-prazos-toggle span{font-size:.75rem;font-variant:small-caps;color:var(--txt3);font-weight:400;text-transform:none;letter-spacing:0}
+.cac-prazos-toggle>span+span{font-size:.75rem;font-variant:small-caps;color:var(--txt3);font-weight:400;text-transform:none;letter-spacing:0}
 .cac-prazos-body{display:block;overflow-x:auto;padding:0 0 4px}
 .cac-prazos-table{width:100%;border-collapse:collapse;font-size:.75rem}
 .cac-prazos-table th{
@@ -52,7 +53,7 @@ if (!document.getElementById(CSS_ID)) {
 .cac-search::placeholder{color:var(--txt3)}
 .cac-search:focus{border-color:var(--red)}
 /* Tabs */
-.cac-tabs{display:flex;gap:0;margin-bottom:16px;border-bottom:2px solid var(--bord)}
+.cac-tabs{display:flex;gap:0;margin-bottom:12px;border-bottom:2px solid var(--bord)}
 .cac-tab{padding:10px 22px;font-size:.88rem;font-weight:700;color:var(--txt3);cursor:pointer;
   font-family:var(--fw);text-transform:uppercase;font-variant:small-caps;letter-spacing:.05em;
   border-bottom:2px solid transparent;margin-bottom:-2px;transition:color .2s,border-color .2s;user-select:none}
@@ -69,8 +70,8 @@ if (!document.getElementById(CSS_ID)) {
   background:var(--surf2);color:var(--txt2);font-size:.82rem;cursor:pointer}
 .cac-empty .cac-btn-retry:hover{border-color:var(--red);color:var(--txt)}
 /* Tabela (cabeçalho + linhas), mesmo padrão visual de .tw/thead/tbody usado em O.S. Executadas */
-:root{--cac-cols:130px minmax(240px,1fr) 130px 130px 150px 200px 32px}
-.cac-table-wrap{overflow-x:auto;border-radius:var(--r);border:1px solid var(--bord)}
+:root{--cac-cols:120px minmax(320px,1fr) 120px 130px 150px 190px 32px}
+.cac-table-wrap{overflow-x:auto;border-radius:var(--r);border:1px solid var(--bord);background:var(--surf)}
 .cac-table-head{display:grid;grid-template-columns:var(--cac-cols);background:var(--surf2);
   border-bottom:1px solid var(--bord);min-width:1000px;padding-left:4px}
 .cac-table-head span{padding:10px 12px;font-family:var(--fw);font-size:13px;font-weight:700;
@@ -95,7 +96,7 @@ if (!document.getElementById(CSS_ID)) {
 .cac-cell:last-child{border-right:none}
 .cac-card-id{font-size:14px;font-weight:600;color:var(--txt);font-family:var(--fm);
   white-space:nowrap;text-overflow:ellipsis}
-.cac-card-desc{font-size:16px;color:var(--txt);font-weight:600;white-space:nowrap;text-overflow:ellipsis}
+.cac-card-desc{font-size:15px;color:var(--txt);font-weight:500;display:block;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;align-self:center}
 .cac-badge{display:inline-flex;align-items:center;padding:2px 9px;border-radius:100px;
   font-family:var(--fw);font-size:13px;font-weight:700;font-variant:small-caps;
   letter-spacing:.03em;border:1px solid currentColor;white-space:nowrap;
@@ -357,10 +358,10 @@ function _buildSkeleton() {
   return `
   <div class="cac-wrap">
     <!-- Card de Prazos por Prioridade -->
-    <div class="cac-prazos-card">
-      <div class="cac-prazos-toggle" id="cac-prazos-toggle">
-        📋 Tabela de Prazos por Prioridade
-      </div>
+    <details class="cac-prazos-card">
+      <summary class="cac-prazos-toggle" id="cac-prazos-toggle" style="cursor:pointer;list-style:none">
+        <span style="font-size:inherit;font-weight:inherit;text-transform:inherit;letter-spacing:inherit;color:inherit">📋 Tabela de Prazos por Prioridade</span><span>clique para ver ▾</span>
+      </summary>
       <div class="cac-prazos-body" id="cac-prazos-body">
         <table class="cac-prazos-table">
           <thead>
@@ -388,9 +389,10 @@ function _buildSkeleton() {
           </tbody>
         </table>
       </div>
-    </div>
+    </details>
 
-    <div class="cac-filtros">
+    <div class="fr">
+      <input id="cac-search" type="text" placeholder="🔍 Buscar por ID, descrição, sala...">
       <select id="cac-fil-prioridade">
         <option value="">Todas as prioridades</option>
         <option value="1">1 – Emergencial</option>
@@ -401,7 +403,6 @@ function _buildSkeleton() {
       <select id="cac-fil-sala">
         <option value="">Todas as salas</option>
       </select>
-      <input class="cac-search" id="cac-search" type="text" placeholder="Buscar por ID, descrição, sala...">
     </div>
 
     <div class="cac-tabs">
