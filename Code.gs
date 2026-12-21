@@ -4,6 +4,9 @@
 // Arquivo ÚNICO compartilhado por sigman-muffato e sigprod-muffato (colado
 // direto no editor do Apps Script; cópias de Code.gs no GitHub não valem).
 //
+// v27 — Gestão das preventivas: renomear modelo (painel admin, prévia+token+frase RENOMEAR, nas 4 abas, tudo-ou-nada), vínculo ativo→modelo
+//   com criação de planos em lote (POST pmImportarVinculo: prévia → gravar), capacidade por dia (PM_CAPACIDADE_DIA; só alerta) e GET pmGestao
+//   (carga semanal × capacidade, cumprimento por mês, histórico por ativo). Sem coluna nova. Planilha de vínculo precisa ser Google Sheets (não .xlsx).
 // v21 — FASE 2: inspeção diária lida da aba InspecaoItens; gravação da inspeção validada e idempotente; alerta de NÃO OK (GET inspAlertas).
 //   Detalhes no bloco "v21 — INSPEÇÃO DIÁRIA". Rode pmCriarAbas() uma vez (cria a aba InspecaoItens) e importe o CSV da lista.
 // v23 — coluna Sistema em ModelosItens (ex.: "Corrente de Arrasto de Filme"). OPCIONAL, até 60 caracteres, só agrupa o checklist.
@@ -210,7 +213,7 @@ var SCHEMAS = {
     'Prazo_Limite','Horas_Turno','Descricao_Planejada','Status',
     'Manutentor_Exec','Data_Execucao','Hora_Inicio','Hora_Fim',
     'Duracao_Min','Servico_Executado','Criado_Em','Concluido_Em','Fotos',
-    'Baixado_Por','Impressa_Em','Impressa_Por'
+    'Baixado_Por','Impressa_Em','Impressa_Por','PM_Chave'
   ],
   'Solicitacoes': [
     'SOL_Numero','Sala','Maquina','Tipo','Prioridade','Descricao',
@@ -271,7 +274,7 @@ var SCHEMAS = {
   ],
   'ModelosItens': [
     'ID_Item','Modelo','Disciplina','Ordem','Descricao','Ativo','Freq',
-    'Status','Freq_Origem','Aprovado_Por','Aprovado_Em','Sistema'
+    'Status','Freq_Origem','Aprovado_Por','Aprovado_Em','Sistema','Obs_PCM','Seguranca_EPI'
   ],
   'InspecaoItens': [
     'ID_Item','Sala','Equipamento','Sub_Item','Ordem','Ativo'
@@ -395,7 +398,7 @@ var ACL_LEITURA = {
   ordens: P_GEST, planejadas: P_GEST, configuracoes: P_GEST,
   usuarios: P_OPER,
   inspecoes: P_OPER, racs: [P_ADM], historico: P_GEST, compras: P_GEST,
-  preventiva: [P_ADM], manuaisSenhas: P_OPER,
+  manuaisSenhas: P_OPER,
   planosPM: [P_ADM], modelosItens: P_OPER, execItens: P_GEST,
   inspecaoItens: P_OPER
 };
@@ -408,7 +411,6 @@ var ACL_ESCRITA = {
   planejadas:    { append: [P_ADM], update: P_OPER, delete: P_OPER }, // criar = Planejamento (PCM, só admin); concluir/excluir(5 min) = Planejadas e Dashboard
   solicitacoes:  { append: [P_ADM, P_PRO, P_DIR], update: P_OPER, delete: [P_ADM] },
   inspecoes:     { append: P_OPER },
-  preventiva:    { append: [P_ADM] },
   historico:     { append: P_TODOS },
   salas:         { append: [P_ADM], update: [P_ADM], delete: [P_ADM] },
   maquinas:      { append: [P_ADM], update: [P_ADM], delete: [P_ADM] },
@@ -640,21 +642,21 @@ function doGet(e) {
       case 'readManuaisSenhas':
         nega = checarLeitura_(sess, 'manuaisSenhas');
         return resp_(nega || { ok: true, data: readSheet('manuaisSenhas') }, sess);
-      case 'previewPreventivas': // consulta aberta a quem tem a tela Planejadas; GERAR continua só admin
-        if (!pode_(sess, P_OPER)) return resp_(negar_(), sess);
-        return resp_(gerarPreventivasAutomaticas(true), sess);
       case 'pmPrevisao': // SÓ LEITURA: o que o motor de PM geraria hoje. Não grava nada.
         if (!pode_(sess, P_OPER)) return resp_(negar_(), sess);
         return resp_(pmPrevisao_(p.antecedencia, p.desde), sess);
+      case 'pmChecklistTela': // v24: SÓ LEITURA, o plano (checklist) da ocorrência aberta em Planejadas → Preventivas
+        if (!pode_(sess, P_OPER)) return resp_(negar_(), sess);
+        return resp_(pmChecklistTela_(p.chave), sess);
       case 'pmPlanosTela': // v22: SÓ LEITURA para Administração/PCM (a página Planos PM)
         if (!pmPodeMontar_(sess)) return resp_(negar_('Só a Administração ou o PCM abre Planos PM.'), sess);
-        return resp_(pmPlanosTela_(), sess);
-      case 'planos_list':
+        return resp_(pmPlanosTela_(sess), sess);
+      case 'pmGestao': // v27: SÓ LEITURA, carga × capacidade e indicadores
+        if (!pmPodeMontar_(sess)) return resp_(negar_('Só a Administração ou o PCM abre a gestão das preventivas.'), sess);
+        return resp_(pmGestaoDados_(), sess);
+      case 'planos_list': // v23: nomes dos modelos de manutenção (aba ModelosItens), usado no cadastro de Ativos
         if (!pode_(sess, [P_ADM])) return resp_(negar_(), sess);
-        return resp_(listarPlanosPreventiva(), sess);
-      case 'planos_get':
-        if (!pode_(sess, [P_ADM])) return resp_(negar_(), sess);
-        return resp_(carregarPlanoPreventiva(p.modelo), sess);
+        return resp_(pmNomesModelos_(sheetToObjects(getSheet('modelosItens')), []), sess);
     }
     return resp_({ ok: false, error: 'GET action desconhecida: ' + p.action }, sess);
   } catch (err) {
@@ -741,12 +743,33 @@ function doPost(e) {
       case 'pmItensLote':
         if (!pmPodeMontar_(sess)) return resp_(negar_('Só a Administração ou o PCM monta itens.'), sess);
         return resp_(pmItensLote(sess, d), sess);
+      case 'pmGerarOS':
+        if (!pmPodeMontar_(sess)) return resp_(negar_('Só a Administração ou o PCM gera as O.S. de preventiva.'), sess);
+        return resp_(pmGerarOS_(sess ? sess.nome : ''), sess);
+      case 'pmOcultar':
+        if (!pmPodeMontar_(sess)) return resp_(negar_('Só a Administração ou o PCM oculta ativos.'), sess);
+        return resp_(pmOcultar(sess, d), sess);
+      case 'pmAdminEstado':
+        if (!pmEhSuper_(sess)) return resp_(negar_('Somente o usuário admin.'), sess);
+        return resp_(pmAdminEstado_(), sess);
+      case 'pmAdminPreview':
+        if (!pmEhSuper_(sess)) return resp_(negar_('Somente o usuário admin.'), sess);
+        return resp_(pmAdminPreview(sess, d), sess);
+      case 'pmAdminExecutar':
+        if (!pmEhSuper_(sess)) return resp_(negar_('Somente o usuário admin.'), sess);
+        return resp_(pmAdminExecutar(sess, d), sess);
+      case 'pmImportarApp':
+        if (!pmPodeMontar_(sess)) return resp_(negar_('Só a Administração ou o PCM importa modelos.'), sess);
+        return resp_(pmImportarApp(sess, d), sess);
+      case 'pmImportarVinculo':
+        if (!pmPodeMontar_(sess)) return resp_(negar_('Só a Administração ou o PCM vincula ativos.'), sess);
+        return resp_(pmImportarVinculo(sess, d), sess);
+      case 'pmCapacidadeSalvar':
+        if (!pmPodeMontar_(sess)) return resp_(negar_('Só a Administração ou o PCM muda a capacidade.'), sess);
+        return resp_(pmCapacidadeSalvar(sess, d), sess);
       case 'pmCopiarItens':
         if (!pmPodeMontar_(sess)) return resp_(negar_('Só a Administração ou o PCM monta itens.'), sess);
         return resp_(pmCopiarItens(sess, d), sess);
-      case 'gerarPreventivasManual':
-        if (!pode_(sess, [P_ADM])) return resp_(negar_(), sess);
-        return resp_(gerarPreventivasAutomaticas(false), sess);
     }
     return resp_({ ok: false, error: 'POST action desconhecida: ' + d.action }, sess);
   } catch (err) {
@@ -1527,406 +1550,16 @@ function criarTriggerBackup() {
   Logger.log('✅ Trigger de backup diário criado (às 3h).');
 }
 
-const ID_PLANILHA_PLANOS = '1TP4qUd5tR5HmjtrSV6pYeveLSq0txBNtiNWUMVXVbAc';
-
-function listarPlanosPreventiva() {
-  const ss = SpreadsheetApp.openById(ID_PLANILHA_PLANOS);
-  return ss.getSheets()
-    .map(s => s.getName())
-    .filter(nome => !nome.startsWith('_'));
-}
-
-function carregarPlanoPreventiva(nomeModelo) {
-  const ss    = SpreadsheetApp.openById(ID_PLANILHA_PLANOS);
-  const sheet = ss.getSheetByName(nomeModelo);
-  if (!sheet) throw new Error('Modelo "' + nomeModelo + '" não encontrado.');
-  const dados    = sheet.getRange(2, 1, Math.max(sheet.getLastRow() - 1, 0), 2).getValues();
-  const mecanico = dados.map(r => r[0]).filter(v => String(v).trim() !== '');
-  const eletrico = dados.map(r => r[1]).filter(v => String(v).trim() !== '');
-  return { mecanico, eletrico };
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// PREVENTIVA AUTOMÁTICA POR PERIODICIDADE
-// ─────────────────────────────────────────────────────────────────────────
-// Regra: a geração NUNCA depende de a anterior ter sido concluída. É
-// calendário puro — se a periodicidade é Semanal, nasce uma preventiva nova
-// toda semana, executada a anterior ou não. Por isso a referência de cálculo
-// é "quando foi GERADA a última" (coluna Ultima_Preventiva_Gerada, em
-// Maquinas), nunca o status da OS anterior.
-//
-// Como usar:
-//   - GET  previewPreventivas      → dry-run: mostra o que SERIA gerado hoje,
-//                                     sem gravar nada.
-//   - POST gerarPreventivasManual  → gera de verdade (somente administração — checado no servidor desde a v14).
-//   - criarTriggerPreventivas()    → rodar UMA vez no editor pra agendar o
-//                                     disparo diário (5h).
-//   - Pré-requisito: coluna Ultima_Preventiva_Gerada em Maquinas (já existe).
-// ═══════════════════════════════════════════════════════════════════════════
-
-var PERIODICIDADE_DIAS = {
-  'Semanal':    7,
-  'Mensal':     28,   // múltiplos de 7: mesmo dia da semana em todo ciclo
-  'Trimestral': 84,   // v19: 84/168/336 = ciclos do motor de PM (T/S/A), todos múltiplos de 28
-  'Semestral':  168,
-  'Anual':      336
-};
-
-// Salas que NÃO entram na preventiva automática (decisão 01/10/2026: "não
-// tratar ainda"). Comparação sem acento/caixa/espaços nas pontas.
-var SALAS_FORA_PREVENTIVA = [
-  'UTILIDADES', 'SECUNDARIA',
-  'EFLUENTE INDUSTRIAL', 'EFLUENTES FINAIS', 'TRATAMENTO EFLUENTES'
-];
-
+// v24: gerador antigo de preventivas, agendador e leitura da planilha de planos antiga REMOVIDOS (vale o motor de PM / Planos de Manutenção).
 function semAcento_(v) {
   return String(v === null || v === undefined ? '' : v)
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-}
-
-function salaForaPreventiva_(sala) {
-  return SALAS_FORA_PREVENTIVA.indexOf(semAcento_(sala).toUpperCase()) >= 0;
 }
 
 // Ativo: só é "inativo" quando o valor diz isso. Vazio = ativo.
 function ativoSim_(v) {
   var s = semAcento_(v).toLowerCase();
   return ['nao', 'n', 'false', '0', 'inativo', 'desativado', 'off'].indexOf(s) < 0;
-}
-
-// Data da célula → Date em horário LOCAL. Texto 'yyyy-MM-dd' vira meia-noite
-// local (new Date('yyyy-MM-dd') seria UTC e, no fuso -03, cairia no dia anterior).
-function dataLocal_(v) {
-  if (v instanceof Date) return new Date(v.getTime());
-  var s = String(v === null || v === undefined ? '' : v).trim();
-  var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
-  if (m) return new Date(+m[1], +m[2] - 1, +m[3]);
-  return new Date(v);
-}
-
-// dryRun=true: só calcula e devolve o que SERIA gerado, sem gravar nada.
-// dryRun=false: gera de verdade (cria PL em OS_Planejadas + atualiza
-//               Ultima_Preventiva_Gerada em Maquinas).
-//
-// Lock dedicado (não usa comLock genérico): a operação real percorre todas
-// as máquinas e pode levar mais que os 10s do comLock padrão. Trava a
-// seção inteira — leitura de Maquinas + gravação de todas as PL + update
-// da coluna — pra impedir que duas execuções concorrentes (gatilho manual
-// clicado + trigger diário disparando junto, ou duplo clique) leiam o
-// mesmo "ainda não gerada" e criem preventiva duplicada pra mesma máquina.
-// dryRun também passa pelo lock: mais barato que criar dois caminhos, e
-// evita ler Maquinas no meio de uma gravação real em andamento.
-function gerarPreventivasAutomaticas(dryRun) {
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(30000)) {
-    return { ok: false, error: 'Geração de preventivas já em andamento (outra execução segurando o lock). Tente novamente em instantes.' };
-  }
-  try {
-    var ag = null;
-    if (!dryRun) {
-      ag = agendarPreventivasInterno_(false); // dá data às máquinas novas antes de gerar
-      if (!ag.ok) return ag;
-    }
-    var res = gerarPreventivasAutomaticasInterno_(dryRun);
-    if (ag && res && res.ok) res.agendadas = ag.gravadas;
-    return res;
-  } catch (e) {
-    return { ok: false, error: e.toString() };
-  } finally {
-    if (!dryRun) invalidarCacheReadAll_(); // gravou em OS_Planejadas e Maquinas
-    lock.releaseLock();
-  }
-}
-
-function gerarPreventivasAutomaticasInterno_(dryRun) {
-  var shMaq = getSheet('maquinas');
-  var dataMaq = shMaq.getDataRange().getValues();
-  var headers = dataMaq[0];
-
-  var idxAtivo   = headers.indexOf('Ativo');
-  var idxSala    = headers.indexOf('Sala');
-  var idxNome    = headers.indexOf('Nome');
-  var idxTag     = headers.indexOf('Tag');
-  var idxPeriod  = headers.indexOf('Periodicidade_Preventiva');
-  var idxGerada  = headers.indexOf('Ultima_Preventiva_Gerada'); // -1 se a coluna não existir
-
-  if (idxPeriod < 0) {
-    return { ok: false, error: 'Coluna Periodicidade_Preventiva não encontrada em Maquinas.' };
-  }
-  // Sem Ultima_Preventiva_Gerada não há referência de data: a coluna é obrigatória.
-  if (idxGerada < 0) {
-    return { ok: false, error: 'Coluna Ultima_Preventiva_Gerada não existe em Maquinas. Crie o cabeçalho na planilha.' };
-  }
-
-  var hoje = new Date();
-  hoje.setHours(0, 0, 0, 0);
-
-  var geradas = [];
-  var semReferencia = 0; // sem data de referência: ficam de fora até o agendamento dar uma
-
-  for (var i = 1; i < dataMaq.length; i++) {
-    var linha = dataMaq[i];
-    var ativo = idxAtivo >= 0 ? ativoSim_(linha[idxAtivo]) : true;
-    if (!ativo) continue;
-
-    var periodicidade = String(linha[idxPeriod] || '').trim();
-    var intervaloDias = PERIODICIDADE_DIAS[periodicidade];
-    if (!intervaloDias) continue; // sem periodicidade reconhecida, ignora
-    if (salaForaPreventiva_(linha[idxSala])) continue; // sala fora do escopo (ver SALAS_FORA_PREVENTIVA)
-
-    var ultimaGerada = linha[idxGerada];
-    if (ultimaGerada === '' || ultimaGerada === null || ultimaGerada === undefined) { semReferencia++; continue; }
-    var referencia = dataLocal_(ultimaGerada);
-    if (isNaN(referencia.getTime())) { semReferencia++; continue; }
-    referencia.setHours(0, 0, 0, 0);
-
-    var proximaData = new Date(referencia.getTime() + intervaloDias * 24 * 60 * 60 * 1000);
-    if (hoje < proximaData) continue; // ainda não venceu
-
-    var sala   = linha[idxSala];
-    var maquina = linha[idxNome];
-    var tag    = idxTag >= 0 ? linha[idxTag] : '';
-
-    geradas.push({
-      sala: sala, maquina: maquina, tag: tag,
-      periodicidade: periodicidade,
-      prazoLimite: Utilities.formatDate(proximaData, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
-      linhaPlanilha: i + 1 // identifica a máquina pela linha, nunca pelo nome (nomes repetem entre salas)
-    });
-  }
-
-  if (dryRun) {
-    var itens = geradas.map(function(g) {
-      return { sala: g.sala, maquina: g.maquina, tag: g.tag, periodicidade: g.periodicidade, prazoLimite: g.prazoLimite };
-    });
-    return { ok: true, dryRun: true, totalASerGerado: itens.length, semReferencia: semReferencia, itens: itens };
-  }
-
-  // Execução real: grava as OS_Planejadas. appendComNumero_ não abre lock
-  // próprio — já estamos dentro do lock dedicado de gerarPreventivasAutomaticas.
-  // Ultima_Preventiva_Gerada é gravada IMEDIATAMENTE após cada OS criada (não
-  // no fim): se a execução morrer no meio (timeout, erro), o que já foi gerado
-  // não é gerado de novo na rodada seguinte. Quem falhou continua "devendo" e
-  // tenta de novo na próxima rodada.
-  var criadas = [];
-  var falhas = [];
-  geradas.forEach(function(g) {
-    var res = appendComNumero_('planejadas', 'PL_Numero', 'PL-', {
-      Sala: g.sala,
-      Maquina: g.maquina,
-      Tag_Maquina: g.tag,
-      Tipo: 'Preventiva',
-      Prioridade: 3,
-      Prazo_Limite: g.prazoLimite,
-      Descricao_Planejada: 'Preventiva automática — periodicidade: ' + g.periodicidade,
-      Status: 'Pendente',
-      Criado_Em: new Date().toISOString()
-    });
-    logGravacao('Sistema (Preventiva Automática)', 'appendComNumero', 'planejadas', res.numero || (g.sala + '/' + g.maquina), res.ok ? 'sucesso' : 'falha', res.error || '');
-    if (res.ok) {
-      criadas.push(res.numero);
-      shMaq.getRange(g.linhaPlanilha, idxGerada + 1).setValue(hoje);
-    } else {
-      falhas.push({ sala: g.sala, maquina: g.maquina, erro: res.error });
-    }
-  });
-
-  Logger.log('✅ gerarPreventivasAutomaticas — ' + criadas.length + ' criada(s), ' + falhas.length + ' falha(s).');
-  return { ok: true, dryRun: false, criadas: criadas, falhas: falhas, semReferencia: semReferencia };
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// AGENDAMENTO DAS PREVENTIVAS (1ª carga + ativos novos)
-// ─────────────────────────────────────────────────────────────────────────
-// Máquina SEM Ultima_Preventiva_Gerada não gera OS. Esta rotina dá a ela um
-// primeiro vencimento FUTURO, em dia útil, no primeiro dia com vaga
-// (AGENDAR_CAPACIDADE_DIA OS/dia, contando também a volta dos ciclos das
-// máquinas já agendadas) e grava
-//   Ultima_Preventiva_Gerada = vencimento − periodicidade.
-// As periodicidades são múltiplos de 7: a máquina vence sempre no mesmo dia
-// da semana (sem OS em fim de semana, sem drift). Atraso antigo é zerado.
-// Roda sozinha no início de toda geração real (inclusive a diária das 5h),
-// então ativo novo cadastrado entra na agenda no dia seguinte. À mão:
-//   agendarPreventivasPreview() (não grava) / agendarPreventivasReal().
-// Só mexe em máquina ativa, dentro do escopo e SEM data. Pode rodar sempre.
-// ═══════════════════════════════════════════════════════════════════════════
-var AGENDAR_INICIO_MIN     = '2026-10-13'; // não agenda antes desta data (yyyy-MM-dd); passou? usa o próximo dia útil
-var AGENDAR_CAPACIDADE_DIA = 6;
-var AGENDAR_JANELA_DIAS    = 84;           // 1º vencimento cai em até min(periodicidade, 84) dias (v19: era 91)
-var AGENDAR_HORIZONTE_DIAS = 336;          // até onde a carga futura é contada (v19: era 364; múltiplo de 28/84/168/336)
-// Feriados nacionais (só afetam o 1º vencimento; ciclos seguintes repetem o dia da semana).
-// Feriado local/emenda: acrescentar aqui.
-var AGENDAR_FERIADOS = [
-  '2026-10-12', '2026-11-02', '2026-11-20', '2026-12-25',
-  '2027-01-01', '2027-03-26', '2027-04-21', '2027-09-07',
-  '2027-10-12', '2027-11-02', '2027-11-15'
-];
-
-function chaveData_(d) {
-  return Utilities.formatDate(d, Session.getScriptTimeZone(), 'yyyy-MM-dd');
-}
-
-function somaDias_(d, n) {
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
-}
-
-function diffDias_(a, b) { // b − a, em dias de calendário
-  return Math.round((b.getTime() - a.getTime()) / 86400000);
-}
-
-function ehDiaUtil_(d) {
-  var w = d.getDay();
-  return w !== 0 && w !== 6 && AGENDAR_FERIADOS.indexOf(chaveData_(d)) < 0;
-}
-
-function inicioAgendamento_(hoje) {
-  var ini = somaDias_(hoje, 1);
-  var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(AGENDAR_INICIO_MIN);
-  if (m) {
-    var min = new Date(+m[1], +m[2] - 1, +m[3]);
-    if (min > ini) ini = min;
-  }
-  while (!ehDiaUtil_(ini)) ini = somaDias_(ini, 1);
-  return ini;
-}
-
-function agendarPreventivas_(dryRun) {
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(30000)) {
-    return { ok: false, error: 'Outra execução segurando o lock. Tente novamente em instantes.' };
-  }
-  try {
-    return agendarPreventivasInterno_(dryRun);
-  } catch (e) {
-    return { ok: false, error: e.toString() };
-  } finally {
-    if (!dryRun) invalidarCacheReadAll_();
-    lock.releaseLock();
-  }
-}
-
-// SEM lock próprio: chamar de dentro de um lock já ativo.
-function agendarPreventivasInterno_(dryRun) {
-  var cap = AGENDAR_CAPACIDADE_DIA, H = AGENDAR_HORIZONTE_DIAS;
-  if (!(cap > 0)) return { ok: false, error: 'AGENDAR_CAPACIDADE_DIA inválida.' };
-  var hoje = new Date(); hoje.setHours(0, 0, 0, 0);
-  var ini = inicioAgendamento_(hoje);
-
-  var sh   = getSheet('maquinas');
-  var data = sh.getDataRange().getValues();
-  var h    = data[0];
-  var iAtivo = h.indexOf('Ativo'), iSala = h.indexOf('Sala');
-  var iPer = h.indexOf('Periodicidade_Preventiva'), iGer = h.indexOf('Ultima_Preventiva_Gerada');
-  if (iPer < 0 || iGer < 0) {
-    return { ok: false, error: 'Faltam colunas em Maquinas (Periodicidade_Preventiva / Ultima_Preventiva_Gerada).' };
-  }
-
-  var carga = {}; // offset de calendário (a partir de ini) → OS já agendadas, incluindo a volta dos ciclos
-  var soma = function (off, dias, delta) {
-    for (var o = off; o < H; o += dias) carga[o] = (carga[o] || 0) + delta;
-  };
-  var ordemSala = {}, nSalas = 0, novos = [];
-  var cont = { foraEscopo: 0, jaTemData: 0, invalidas: 0 };
-
-  for (var i = 1; i < data.length; i++) {
-    var l = data[i];
-    if (iAtivo >= 0 && !ativoSim_(l[iAtivo])) continue;
-    var dias = PERIODICIDADE_DIAS[String(l[iPer] || '').trim()];
-    if (!dias) continue;
-    if (salaForaPreventiva_(l[iSala])) { cont.foraEscopo++; continue; }
-    var g = l[iGer];
-    if (g === '' || g === null || g === undefined) {
-      var sala = String(l[iSala]);
-      if (!(sala in ordemSala)) ordemSala[sala] = nSalas++;
-      novos.push({ linha: i, sala: sala, dias: dias, ord: ordemSala[sala] });
-      continue;
-    }
-    var ult = dataLocal_(g);
-    if (isNaN(ult.getTime())) { cont.invalidas++; continue; }
-    cont.jaTemData++;
-    var venc = somaDias_(ult, dias);
-    var atraso = diffDias_(venc, ini);
-    if (atraso > 0) venc = somaDias_(venc, Math.ceil(atraso / dias) * dias);
-    soma(diffDias_(ini, venc), dias, 1);
-  }
-
-  // Mais frequentes primeiro; dentro disso, por sala (técnico atende a sala toda no mesmo dia).
-  novos.sort(function (a, b) { return (a.dias - b.dias) || (a.ord - b.ord) || (a.linha - b.linha); });
-  var uteis = [];
-  for (var d0 = 0; d0 < AGENDAR_JANELA_DIAS; d0++) if (ehDiaUtil_(somaDias_(ini, d0))) uteis.push(d0);
-
-  var forcadas = 0;
-  novos.forEach(function (it) {
-    var janela = Math.min(it.dias, AGENDAR_JANELA_DIAS);
-    var escolhido = -1, melhor = -1, picoMelhor = 1e9;
-    for (var q = 0; q < uteis.length && uteis[q] < janela; q++) {
-      var o2 = uteis[q], pico = 0;
-      for (var r = o2; r < H; r += it.dias) { var c = carga[r] || 0; if (c > pico) pico = c; }
-      if (pico < cap) { escolhido = o2; break; }
-      if (pico < picoMelhor) { picoMelhor = pico; melhor = o2; }
-    }
-    if (escolhido < 0) { escolhido = melhor >= 0 ? melhor : (uteis.length ? uteis[0] : 0); forcadas++; }
-    soma(escolhido, it.dias, 1);
-    it.vence  = somaDias_(ini, escolhido);
-    it.ultima = somaDias_(it.vence, -it.dias);
-  });
-
-  var porDia = {}, porSala = {};
-  novos.forEach(function (it) {
-    var c = chaveData_(it.vence);
-    porDia[c] = (porDia[c] || 0) + 1;
-    var ps = porSala[it.sala] || (porSala[it.sala] = { n: 0, de: c, ate: c });
-    ps.n++; if (c < ps.de) ps.de = c; if (c > ps.ate) ps.ate = c;
-  });
-  var maxCarga = 0, diasAcimaCap = 0;
-  Object.keys(carga).forEach(function (k) {
-    if (carga[k] > maxCarga) maxCarga = carga[k];
-    if (carga[k] > cap) diasAcimaCap++;
-  });
-
-  if (!dryRun && novos.length) {
-    // Só mexe na coluna Ultima_Preventiva_Gerada; preserva o que já existe nas demais linhas.
-    var rng  = sh.getRange(2, iGer + 1, data.length - 1, 1);
-    var vals = rng.getValues();
-    novos.forEach(function (it) { vals[it.linha - 1][0] = it.ultima; });
-    rng.setValues(vals);
-    rng.setNumberFormat('yyyy-mm-dd');
-  }
-
-  return {
-    ok: true, dryRun: !!dryRun, inicio: chaveData_(ini), capacidadeDia: cap,
-    novas: novos.length, gravadas: dryRun ? 0 : novos.length,
-    jaTemData: cont.jaTemData, foraEscopo: cont.foraEscopo, datasInvalidas: cont.invalidas,
-    acimaDaCapacidade: forcadas, maxCarga: maxCarga, diasAcimaCap: diasAcimaCap,
-    porDia: porDia, porSala: porSala
-  };
-}
-
-function agendarLog_(r) {
-  if (!r.ok) { Logger.log('ERRO: ' + r.error); return; }
-  Logger.log((r.dryRun ? 'PREVIEW (nada gravado)' : 'GRAVADO: ' + r.gravadas + ' linha(s)') + ' | inicio=' + r.inicio + ' cap/dia=' + r.capacidadeDia);
-  Logger.log('novas=' + r.novas + ' jaTemData=' + r.jaTemData + ' foraEscopo=' + r.foraEscopo + ' datasInvalidas=' + r.datasInvalidas);
-  Logger.log('acimaDaCapacidade=' + r.acimaDaCapacidade + ' maxCarga=' + r.maxCarga + ' diasAcimaCap=' + r.diasAcimaCap);
-  Logger.log('porDia=' + JSON.stringify(r.porDia));
-  Logger.log('porSala=' + JSON.stringify(r.porSala));
-}
-
-function agendarPreventivasPreview() { agendarLog_(agendarPreventivas_(true)); }
-function agendarPreventivasReal()    { agendarLog_(agendarPreventivas_(false)); }
-
-// Rodar UMA VEZ, manualmente, depois de validar o preview e testar
-// gerarPreventivasAutomaticas(false). Agenda o disparo diário às 5h (antes do
-// início do 1º turno).
-function criarTriggerPreventivas() {
-  ScriptApp.getProjectTriggers().forEach(function(t) {
-    if (t.getHandlerFunction() === 'rodarGeracaoPreventivasDiaria') ScriptApp.deleteTrigger(t);
-  });
-  ScriptApp.newTrigger('rodarGeracaoPreventivasDiaria').timeBased().everyDays(1).atHour(5).create();
-  Logger.log('✅ Trigger de preventivas automáticas criado (diário, às 5h).');
-}
-
-function rodarGeracaoPreventivasDiaria() {
-  gerarPreventivasAutomaticas(false);
 }
 
 // Igual a jsonOut, mas recebe JSON já serializado (evita parse + stringify
@@ -2162,7 +1795,7 @@ function pmValidarItemRow_(r, isUpdate) {
     if (!/^[QMTSA]$/.test(String(r.Freq === undefined ? '' : r.Freq))) return 'Frequência inválida (use Q, M, T, S ou A).';
     var sh = getSheet('modelosItens');
     var h = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
-    var falta = ['Freq', 'Status', 'Freq_Origem', 'Aprovado_Por', 'Aprovado_Em', 'Sistema'].filter(function(c) { return h.indexOf(c) < 0; });
+    var falta = ['Freq', 'Status', 'Freq_Origem', 'Aprovado_Por', 'Aprovado_Em', 'Sistema', 'Obs_PCM', 'Seguranca_EPI'].filter(function(c) { return h.indexOf(c) < 0; });
     if (falta.length) return 'A aba ModelosItens ainda não tem a(s) coluna(s) ' + falta.join(', ') + '. Rode pmCriarAbas() no editor.';
   }
   return null;
@@ -2216,7 +1849,7 @@ function pmCriarAbas() {
     ['modelosItens', 'Freq', ['Q', 'M', 'T', 'S', 'A']],
     ['modelosItens', 'Status', PM_STATUS_ITEM],
     ['modelosItens', 'Freq_Origem', PM_FREQ_ORIGENS],
-    ['execItens', 'Resultado', ['OK', 'CORRIGI', 'CORRETIVA', 'PARAR']]
+    ['execItens', 'Resultado', ['OK', 'CORRIGI', 'CORRETIVA', 'PARAR', 'NA']]
   ];
   listas.forEach(function(l) {
     var sh = getSheet(l[0]), h = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0], i = h.indexOf(l[1]);
@@ -2317,7 +1950,8 @@ function baixaValidar_(d, hoje) {
       if (d.viradaMeiaNoite !== true) return { erro: vErro_('Hora fim menor que o início: confirme que o serviço virou a meia-noite.', 'MEIA_NOITE') };
       dur += 1440;
     }
-    if (!parada) parada = dur;
+    var semParada = (d.semParada === true && PM_CONCLUINDO_ !== ''); // preventiva (checklist) não para a máquina nem entra no OEE
+    if (semParada) parada = 0; else if (!parada) parada = dur;
     if (parada > dur) return { erro: vErro_('Tempo de parada (' + parada + ' min) maior que a duração (' + dur + ' min).') };
   } else if (parada > 1440) {
     return { erro: vErro_('Tempo de parada acima de 24 h sem horários informados.') };
@@ -2373,8 +2007,13 @@ function concluirOS(sess, d) {
     for (var i = 1; i < dados.length; i++) { if (String(dados[i][idx]).trim() === numero) { li = i; break; } }
     if (li < 0) return vErro_('Não encontrada: ' + numero, 'NOTFOUND');
     var linha = {}; h.forEach(function(c, j) { linha[c] = dados[li][j]; });
+    // v25: O.S. de plano de manutenção só conclui pelo checklist (pmGravarChecklist ajusta PM_CONCLUINDO_ por dentro do servidor).
+    var pmCh = String(linha.PM_Chave === undefined ? '' : linha.PM_Chave).trim();
+    if (tipo === 'plan' && pmCh && PM_CONCLUINDO_ !== pmCh && !ehConcluida_(linha.Status)) {
+      return vErro_('Esta O.S. é de um plano de manutenção: abra o plano e finalize o checklist.', 'PM_CHECKLIST');
+    }
 
-    // OS já gravada para esta origem (conclusão anterior, ou sobra de uma gravação interrompida)
+    // O.S. já gravada para esta origem (conclusão anterior, ou sobra de uma gravação interrompida)
     var oc = shO.getDataRange().getValues(), oh = oc[0], iRef = oh.indexOf('OS_Origem_Ref'), iNum = oh.indexOf('OS_Numero');
     var iBx = oh.indexOf('Baixado_Por'), iCr = oh.indexOf('Criado_Em'), osExist = null;
     for (var k = 1; k < oc.length; k++) {
@@ -2504,7 +2143,7 @@ var PM_FREQ_ORIGENS = ['Manual', 'PCM', 'Sugerida'];
 var PM_CARGOS_APROVADORES = ['pcm'];
 // Só o servidor grava estes campos. Conteúdo = mudar qualquer um deles em item já enviado/aprovado invalida a aprovação.
 var PM_CAMPOS_ITEM_SERVIDOR = ['Status', 'Freq_Origem', 'Aprovado_Por', 'Aprovado_Em'];
-var PM_CAMPOS_ITEM_CONTEUDO = ['Modelo', 'Disciplina', 'Descricao', 'Freq'];
+var PM_CAMPOS_ITEM_CONTEUDO = ['Modelo', 'Disciplina', 'Descricao', 'Freq', 'Seguranca_EPI']; // v24: mudar a segurança invalida a aprovação; Obs_PCM não
 
 // Qualquer valor → status canônico. Vazio/desconhecido = Rascunho (nunca Aprovado por acidente).
 function pmStatusItem_(v) {
@@ -2547,6 +2186,8 @@ function pmItemCamposErro_(r, parcial) {
   if (r.Ativo !== undefined && !/^(Sim|Nao)$/.test(txt('Ativo'))) return 'Ativo inválido (Sim ou Nao).';
   if (r.Sistema !== undefined && r.Sistema !== null && typeof r.Sistema !== 'string') return 'Sistema inválido.';
   if (txt('Sistema').length > 60) return 'Sistema acima de 60 caracteres.';
+  if (txt('Obs_PCM').length > 500) return 'Obs_PCM acima de 500 caracteres.';
+  if (txt('Seguranca_EPI').length > 500) return 'Seguranca_EPI acima de 500 caracteres.';
   return '';
 }
 
@@ -2577,6 +2218,8 @@ function pmItemAtualizarCalc_(atual, novo) {
     valores[c] = novo[c] !== undefined ? novo[c] : atual[c];
   });
   if (valores.Freq !== undefined) valores.Freq = String(valores.Freq).trim().toUpperCase();
+  if (valores.Obs_PCM !== undefined) valores.Obs_PCM = pmTxt_(valores.Obs_PCM);
+  if (valores.Seguranca_EPI !== undefined) valores.Seguranca_EPI = pmTxt_(valores.Seguranca_EPI);
   if (valores.Sistema !== undefined) valores.Sistema = pmTxt_(valores.Sistema); // v23: só agrupamento; NÃO está em PM_CAMPOS_ITEM_CONTEUDO (não desfaz aprovação)
   var volta = mudou && st !== 'Rascunho';
   valores.Status = volta ? 'Rascunho' : st;
@@ -2678,6 +2321,7 @@ function pmCriarItem_(sess, d) {
     var reg = {};
     SCHEMAS.ModelosItens.forEach(function(k) { reg[k] = row[k] !== undefined ? row[k] : ''; });
     reg.ID_Item = id; reg.Freq = String(row.Freq).trim(); reg.Sistema = pmTxt_(row.Sistema);
+    reg.Obs_PCM = pmTxt_(row.Obs_PCM); reg.Seguranca_EPI = pmTxt_(row.Seguranca_EPI);
     reg.Ativo = row.Ativo === undefined || String(row.Ativo).trim() === '' ? 'Sim' : String(row.Ativo).trim();
     reg.Status = 'Rascunho'; reg.Freq_Origem = 'Manual'; reg.Aprovado_Por = ''; reg.Aprovado_Em = '';
     sh.appendRow(c.h.map(function(k) { return reg[k] !== undefined ? reg[k] : ''; }));
@@ -3060,7 +2704,8 @@ function pmGerarItensNovos_(itensRows, modelo, lista) {
     var seq = String(maxSeq);
     while (seq.length < 3) seq = '0' + seq;
     novos.push({ ID_Item: prefixo + '-' + seq, Modelo: modelo, Disciplina: x.Disciplina, Ordem: maxOrd, Descricao: x.Descricao, Ativo: 'Sim',
-                 Freq: x.Freq, Status: 'Rascunho', Freq_Origem: x.Freq_Origem || 'Manual', Aprovado_Por: '', Aprovado_Em: '', Sistema: x.Sistema || '' });
+                 Freq: x.Freq, Status: 'Rascunho', Freq_Origem: x.Freq_Origem || 'Manual', Aprovado_Por: '', Aprovado_Em: '', Sistema: x.Sistema || '',
+                 Obs_PCM: x.Obs_PCM || '', Seguranca_EPI: x.Seguranca_EPI || '' });
   });
   return { novos: novos, pulados: pulados };
 }
@@ -3120,7 +2765,9 @@ function pmCopiarItensCalc_(itensRows, planosRows, d) {
     if (freqs && freqs.indexOf(fr) < 0) return;
     var org = String(it.Freq_Origem === undefined ? '' : it.Freq_Origem).trim();
     var sisC = pmTxt_(it.Sistema); if (sisC.length > 60) sisC = '';
-    lista.push({ Disciplina: disc, Freq: fr, Descricao: desc, Freq_Origem: PM_FREQ_ORIGENS.indexOf(org) >= 0 ? org : 'Manual', Sistema: sisC });
+    var obsC = pmTxt_(it.Obs_PCM); if (obsC.length > 500) obsC = '';
+    var segC = pmTxt_(it.Seguranca_EPI); if (segC.length > 500) segC = '';
+    lista.push({ Disciplina: disc, Freq: fr, Descricao: desc, Freq_Origem: PM_FREQ_ORIGENS.indexOf(org) >= 0 ? org : 'Manual', Sistema: sisC, Obs_PCM: obsC, Seguranca_EPI: segC });
   });
   if (!lista.length) return vErro_('Nada para copiar: o modelo de origem não tem item ativo válido' + (freqs ? ' nessas frequências' : '') + '.', 'NOTFOUND');
   var g = pmGerarItensNovos_(itensRows, para, lista);
@@ -3168,7 +2815,7 @@ function pmCopiarItens(sess, d) {
 }
 
 // GET pmPlanosTela: tudo que a página Planos PM precisa (só Administração/PCM). Só lê.
-function pmPlanosTela_() {
+function pmPlanosTela_(sess) {
   var planos = sheetToObjects(getSheet('planosPM')).map(function(r) {
     return { ID_Plano: r.ID_Plano, ID_Maquina: r.ID_Maquina, Freq: r.Freq, Modelo: r.Modelo, Primeira: r.Primeira, Ativo: r.Ativo };
   });
@@ -3176,13 +2823,15 @@ function pmPlanosTela_() {
     return { ID_Item: r.ID_Item, Modelo: r.Modelo, Disciplina: r.Disciplina, Ordem: r.Ordem, Descricao: r.Descricao, Ativo: r.Ativo, Freq: r.Freq,
              Status: pmStatusItem_(r.Status), Freq_Origem: r.Freq_Origem === undefined || r.Freq_Origem === '' ? 'Manual' : r.Freq_Origem,
              Aprovado_Por: r.Aprovado_Por === undefined ? '' : r.Aprovado_Por, Aprovado_Em: r.Aprovado_Em === undefined ? '' : r.Aprovado_Em,
-             Sistema: r.Sistema === undefined || r.Sistema === null ? '' : String(r.Sistema).trim() };
+             Sistema: r.Sistema === undefined || r.Sistema === null ? '' : String(r.Sistema).trim(),
+             Obs_PCM: r.Obs_PCM === undefined || r.Obs_PCM === null ? '' : String(r.Obs_PCM).trim(),
+             Seguranca_EPI: r.Seguranca_EPI === undefined || r.Seguranca_EPI === null ? '' : String(r.Seguranca_EPI).trim() };
   });
-  return { ok: true, hoje: pmHoje_(), planos: planos, itens: itens };
+  return { ok: true, hoje: pmHoje_(), planos: planos, itens: itens, ocultos: pmOcultosLer_(), liberado: pmLiberado_(), superAdmin: pmEhSuper_(sess) };
 }
 
 // ── Checklist do PM (3c) ─────────────────────────────────────────────────────
-var PM_RESULTADOS = ['OK', 'CORRIGI', 'CORRETIVA', 'PARAR'];
+var PM_RESULTADOS = ['OK', 'CORRIGI', 'CORRETIVA', 'PARAR', 'NA']; // CORRIGI = "Reparado - OK"; CORRETIVA/PARAR = NOK; NA = Não se aplica (sem observação: o mesmo plano serve a máquinas diferentes)
 var PM_ORDEM_FREQ = ['Q', 'M', 'T', 'S', 'A'];
 
 // Itens que a OS da chave exige: ativos, do(s) modelo(s) dos planos da ocorrência, com Freq <= frequência da OS (cascata).
@@ -3208,16 +2857,32 @@ function pmChecklistValidar_(enviados, exigidos) {
     if (!own_(porId, id)) return 'Item fora do checklist desta OS: ' + id;
     if (own_(vistos, id)) return 'Item repetido na lista: ' + id;
     vistos[id] = 1;
-    if (PM_RESULTADOS.indexOf(e.Resultado) < 0) return 'Resultado inválido no item ' + id + ' (use OK, CORRIGI, CORRETIVA ou PARAR).';
-    if (e.Resultado !== 'OK' && String(e.Observacao || '').trim().length < 3) return 'Descreva o problema no item ' + id + ' (observação obrigatória quando não está OK).';
+    if (PM_RESULTADOS.indexOf(e.Resultado) < 0) return 'Resultado inválido no item ' + id + ' (use OK, CORRIGI, CORRETIVA, PARAR ou NA).';
+    if (e.Resultado !== 'OK' && e.Resultado !== 'NA' && String(e.Observacao || '').trim().length < 3) return 'Descreva o problema no item ' + id + ' (observação obrigatória em REPARADO e NOK; "Não se aplica" não exige).';
     if (String(e.Observacao || '').length > 1000) return 'Observação longa demais no item ' + id + '.';
-    if (e.Foto_URL && !/^https:\/\//.test(String(e.Foto_URL))) return 'Endereço de foto inválido no item ' + id + '.';
+    if (e.Foto_URL) return 'Foto por item não é aceita: anexe as fotos ao plano.';
   }
   return '';
 }
 
+// Fotos do PLANO (não do item): até 10 links do Drive. Ficam como JSON em Foto_URL da primeira linha gravada da ocorrência.
+var PM_FOTO_RE = /^https:\/\/drive\.google\.com\/file\/d\/[A-Za-z0-9_\-]+\/view$/;
+function pmFotosValidar_(fotos) {
+  if (fotos === undefined || fotos === null) return '';
+  if (!Array.isArray(fotos) || fotos.length > 10) return 'Fotos do plano inválidas (máx. 10).';
+  for (var i = 0; i < fotos.length; i++) if (!PM_FOTO_RE.test(String(fotos[i]))) return 'Endereço de foto inválido.';
+  return '';
+}
+function pmFotosLista_(v) {
+  v = String(v === undefined || v === null ? '' : v).trim();
+  if (!v) return [];
+  if (v.charAt(0) === '[') { try { var a = JSON.parse(v); return Array.isArray(a) ? a.filter(function(u) { return PM_FOTO_RE.test(String(u)); }) : []; } catch (e) { return []; } }
+  return PM_FOTO_RE.test(v) ? [v] : [];
+}
+function pmFotosUniao_(a, b) { var r = a.slice(); b.forEach(function(u) { if (r.indexOf(u) < 0) r.push(u); }); return r; }
+
 // POST pmGravarChecklist — única porta de escrita em ExecucaoItens (v18 tirou o append genérico).
-// d: { chave:'ID_Maquina|AAAA-MM-DD', itens:[{ID_Item,Resultado,Observacao,Foto_URL}], finalizar:bool, manutentor, feitaEm?, osNumero? }
+// d: { chave:'ID_Maquina|AAAA-MM-DD', itens:[{ID_Item,Resultado,Observacao}], fotos:[urlsDoDrive], finalizar:bool, manutentor, feitaEm?, osNumero? }
 // Só a ocorrência que existe na grade de PM é aceita. CORRETIVA/PARAR abrem O.S. corretiva (PARAR = prioridade 1).
 // A OS do PM só conta como feita (Feita_Em) quando finalizar=true e TODOS os itens exigidos têm resultado.
 function pmGravarChecklist(sess, d) {
@@ -3226,10 +2891,17 @@ function pmGravarChecklist(sess, d) {
   if (!m || !PMMotor.dataValida(m[2])) return vErro_('Chave inválida (use ID_Maquina|AAAA-MM-DD).');
   var chave = m[1] + '|' + m[2], idMaq = m[1], venc = m[2];
   if (!Array.isArray(d.itens) || d.itens.length > 600) return vErro_('Lista de itens inválida (máx. 600).');
+  var erroFotos = pmFotosValidar_(d.fotos);
+  if (erroFotos) return vErro_(erroFotos);
+  var fotosNovas = Array.isArray(d.fotos) ? d.fotos.map(String) : [];
   var canon = manutentorCanonico_(d.manutentor);
   if (!canon) return vErro_('Manutentor inválido: escolha um usuário ativo de Manutenção ou Administração.');
   var hoje = pmHoje_(), feitaEm = String(d.feitaEm || hoje).trim();
   if (d.finalizar === true && (!PMMotor.dataValida(feitaEm) || feitaEm > hoje)) return vErro_('Data de conclusão inválida ou futura.');
+  if (d.finalizar === true) {
+    var chkH = baixaValidar_({ manutentor: canon, desc: 'x', data: feitaEm, ini: d.ini, fim: d.fim, viradaMeiaNoite: d.viradaMeiaNoite === true, parada: 0 }, hoje);
+    if (chkH.erro) return chkH.erro;
+  }
   var osNum = String(d.osNumero || '').trim();
   if (osNum && !/^PL-\d{1,8}$/.test(osNum)) return vErro_('Número de O.S. inválido.');
 
@@ -3293,11 +2965,13 @@ function pmGravarChecklist(sess, d) {
       novos.forEach(function(e) { ja[chave + '|' + String(e.ID_Item).trim()] = 1; });
       exigidos.forEach(function(it) { if (!ja[chave + '|' + String(it.ID_Item).trim()]) faltam.push(String(it.ID_Item).trim()); });
       if (faltam.length) return vErro_('Faltam ' + faltam.length + ' item(ns) para finalizar: ' + faltam.slice(0, 10).join(', ') + (faltam.length > 10 ? '…' : ''));
-      if (jaFinal && !novos.length) return { ok: true, duplicataEvitada: true, gravados: 0, finalizada: true, corretivas: [] };
+      if (jaFinal && !novos.length) return { ok: true, _info: { freq: occ.freq, maquina: maq.Nome, sala: maq.Sala, tag: maq.Tag || '' }, duplicataEvitada: true, gravados: 0, finalizada: true, corretivas: [] };
     }
 
     var porId = {}; exigidos.forEach(function(it) { porId[String(it.ID_Item).trim()] = it; });
     var agora = new Date().toISOString(), corretivas = [], linhasNovas = [];
+    var plOrigem = '';
+    Repo.listar('planejadas').forEach(function(r) { if (String(r.PM_Chave === undefined ? '' : r.PM_Chave).trim() === chave) plOrigem = String(r.PL_Numero); });
     novos.forEach(function(e) {
       var id = String(e.ID_Item).trim(), it = porId[id], osCor = '';
       if (e.Resultado === 'CORRETIVA' || e.Resultado === 'PARAR') {
@@ -3306,7 +2980,7 @@ function pmGravarChecklist(sess, d) {
         var r = appendComNumero_('planejadas', 'PL_Numero', 'PL-', {
           Sala: maq.Sala, Maquina: maq.Nome, Tag_Maquina: maq.Tag || '', Tipo: 'Corretiva', Prioridade: parar ? '1' : '2',
           Prazo_Limite: prazo, Horas_Turno: 10, Status: 'Pendente', Criado_Em: agora,
-          Descricao_Planejada: '[PM ' + chave + '] ' + String(it.Descricao).trim() + ' — ' + String(e.Observacao).trim()
+          Descricao_Planejada: '[PM ' + chave + (plOrigem ? ' · origem ' + plOrigem : '') + '] ' + String(it.Descricao).trim() + ' — ' + String(e.Observacao).trim()
         });
         if (!r.ok) throw new Error('Falha ao abrir a corretiva do item ' + id + ': ' + (r.error || ''));
         osCor = r.numero; corretivas.push({ item: id, os: r.numero, prioridade: parar ? '1' : '2' });
@@ -3324,18 +2998,486 @@ function pmGravarChecklist(sess, d) {
       linhasNovas.forEach(function(l) { l[iFe] = feitaEm; });
       linhasChave.forEach(function(li) { shE.getRange(li + 1, cFe).setNumberFormat('@').setValue(feitaEm); });
     }
+    var iFoto = h.indexOf('Foto_URL');
+    if (fotosNovas.length && iFoto >= 0) {
+      if (linhasNovas.length) {
+        linhasNovas[0][iFoto] = JSON.stringify(pmFotosUniao_([], fotosNovas));
+      } else if (linhasChave.length) {
+        var li0 = linhasChave[0], ant = pmFotosLista_(dados[li0][iFoto]);
+        shE.getRange(li0 + 1, iFoto + 1).setNumberFormat('@').setValue(JSON.stringify(pmFotosUniao_(ant, fotosNovas)));
+      }
+    }
     if (linhasNovas.length) shE.getRange(shE.getLastRow() + 1, 1, linhasNovas.length, h.length).setValues(linhasNovas);
-    return { ok: true, gravados: linhasNovas.length, ja_registrados: d.itens.length - novos.length, total: totalApos,
+    return { ok: true, _info: { freq: occ.freq, maquina: maq.Nome, sala: maq.Sala, tag: maq.Tag || '' }, fotos: fotosNovas.length, gravados: linhasNovas.length, ja_registrados: d.itens.length - novos.length, total: totalApos,
              exigidos: exigidos.length, finalizada: d.finalizar === true, corretivas: corretivas };
   });
-  logGravacao(usuario, 'pmGravarChecklist', 'execItens', chave, res.ok ? 'sucesso' : 'falha', res.error || ((res.gravados || 0) + ' item(ns)'));
+  if (res.ok && d.finalizar === true && res.finalizada) {
+    res.os = pmConcluirOSDoPlano_(sess, d, chave, canon, feitaEm, res, fotosNovas);
+  }
+  delete res._info;
+  logGravacao(usuario, 'pmGravarChecklist', 'execItens', chave, res.ok ? 'sucesso' : 'falha', res.error || ((res.gravados || 0) + ' item(ns)' + (res.os && res.os.numero ? ' · ' + res.os.numero : '')));
   return res;
+}
+
+// ── v24 — Checklist da ocorrência (SÓ LEITURA) ───────────────────────────────────────────────────────
+// GET pmChecklistTela?chave=ID_Maquina|AAAA-MM-DD (P_OPER): o plano que o manutentor abre ao clicar na máquina em
+// Planejadas → Preventivas. Mesma regra do pmGravarChecklist: itens ATIVOS e APROVADOS do(s) modelo(s) dos planos da
+// ocorrência, com Freq <= frequência da ocorrência (cascata Q<M<T<S<A). Devolve também o que já foi gravado (retomar).
+// Puro (sem planilha): recebe as linhas. Devolve { ok:true, ... } ou vErro_.
+function pmOSDaChave_(rows, chave) {
+  var o = '';
+  (rows || []).forEach(function(r) { if (String(r.PM_Chave === undefined ? '' : r.PM_Chave).trim() === chave) o = String(r.PL_Numero); });
+  return o;
+}
+function pmOSConcluida_(rows, chave) {
+  var ok = false;
+  (rows || []).forEach(function(r) { if (String(r.PM_Chave === undefined ? '' : r.PM_Chave).trim() === chave && ehConcluida_(r.Status)) ok = true; });
+  return ok;
+}
+function pmChecklistTelaCalc_(planosRows, maquinasRows, itensRows, execRows, chave, hoje, planejadasRows) {
+  var m = /^(.+)\|(\d{4}-\d{2}-\d{2})$/.exec(String(chave || '').trim());
+  if (!m || !PMMotor.dataValida(m[2])) return vErro_('Chave inválida (use ID_Maquina|AAAA-MM-DD).');
+  var ch = m[1] + '|' + m[2], idMaq = m[1], venc = m[2];
+  var maq = null;
+  maquinasRows.forEach(function(x) { if (String(x.ID_Maquina).trim() === idMaq) maq = x; });
+  if (!maq) return vErro_('ID_Maquina não existe em Maquinas: ' + idMaq, 'NOTFOUND');
+  var planos = [];
+  planosRows.forEach(function(r) {
+    if (String(r.ID_Maquina).trim() !== idMaq || !ativoSim_(r.Ativo)) return;
+    var p = { id: String(r.ID_Plano).trim(), maquina: idMaq, freq: String(r.Freq).trim().toUpperCase(), primeira: String(r.Primeira).trim(),
+              ciclo: r.Ciclo_Dias, tol: r.Tol_Dias, ativo: true, modelo: String(r.Modelo || '').trim() };
+    if (!PMMotor.validar(p)) planos.push(p);
+  });
+  var occ = null;
+  PMMotor.gerar(planos, venc).forEach(function(o) { if (o.chave === ch) occ = o; });
+  if (!occ) return vErro_('Esta chave não existe na grade de PM (máquina/data sem plano ativo).', 'NOTFOUND');
+  var modelos = [];
+  planos.forEach(function(p) { if (occ.planos.indexOf(p.id) >= 0 && p.modelo && modelos.indexOf(p.modelo) < 0) modelos.push(p.modelo); });
+  if (!modelos.length) return vErro_('Os planos desta ocorrência não têm Modelo definido.');
+  var exigidos = pmItensExigidos_(modelos, occ.freq, itensRows);
+  var aguardando = itensRows.filter(function(it) {
+    return ativoSim_(it.Ativo) && modelos.indexOf(String(it.Modelo).trim()) >= 0 && pmStatusItem_(it.Status) !== 'Aprovado' &&
+           PM_ORDEM_FREQ.indexOf(String(it.Freq).trim()) >= 0 && PM_ORDEM_FREQ.indexOf(String(it.Freq).trim()) <= PM_ORDEM_FREQ.indexOf(occ.freq);
+  }).length;
+  var feitos = {}, finalizada = false, feitaEm = '', manutentor = '', fotos = [];
+  execRows.forEach(function(e) {
+    if (String(e.Chave === undefined ? '' : e.Chave).trim() !== ch) return;
+    var pre = ch + '|', id = String(e.ID_Exec === undefined ? '' : e.ID_Exec).trim();
+    if (id.indexOf(pre) !== 0) return;
+    feitos[id.substring(pre.length)] = { Resultado: String(e.Resultado || ''), Observacao: String(e.Observacao || ''), OS_Corretiva: String(e.OS_Corretiva || '') };
+    fotos = pmFotosUniao_(fotos, pmFotosLista_(e.Foto_URL));
+    var fe = String(e.Feita_Em === undefined ? '' : e.Feita_Em).trim();
+    if (fe) { finalizada = true; feitaEm = fe; }
+    if (e.Manutentor) manutentor = String(e.Manutentor);
+  });
+  var ordDisc = { Mecanico: 0, Eletrico: 1 };
+  var itens = exigidos.map(function(it) {
+    var id = String(it.ID_Item).trim(), f = own_(feitos, id) ? feitos[id] : null;
+    return { ID_Item: id, Disciplina: String(it.Disciplina).trim(), Ordem: Number(it.Ordem) || 0, Sistema: pmTxt_(it.Sistema),
+             Descricao: String(it.Descricao).trim(), Freq: String(it.Freq).trim(), Obs_PCM: pmTxt_(it.Obs_PCM), Seguranca_EPI: pmTxt_(it.Seguranca_EPI),
+             Resultado: f ? f.Resultado : '', Observacao: f ? f.Observacao : '', OS_Corretiva: f ? f.OS_Corretiva : '' };
+  });
+  itens.sort(function(a, b) { return ((ordDisc[a.Disciplina] || 0) - (ordDisc[b.Disciplina] || 0)) || (a.Ordem - b.Ordem); });
+  if (!itens.length) {
+    return vErro_(aguardando
+      ? 'Nenhum item APROVADO para ' + modelos.join(', ') + ' na frequência ' + occ.freq + ' (' + aguardando + ' item(ns) aguardando aprovação).'
+      : 'Nenhum item de checklist cadastrado para ' + modelos.join(', ') + ' na frequência ' + occ.freq + '.');
+  }
+  return { ok: true, chave: ch, hoje: hoje, maquina_id: idMaq, maquina: maq.Nome || '', tag: maq.Tag || '', sala: maq.Sala || '',
+           freq: occ.freq, venc: venc, tolAte: occ.tolAte, planos: occ.planos, modelos: modelos, itens: itens,
+           aguardandoAprovacao: aguardando, os: pmOSDaChave_(planejadasRows, ch), osConcluida: pmOSConcluida_(planejadasRows, ch), fotos: fotos, finalizada: finalizada, feitaEm: feitaEm, manutentor: manutentor };
+}
+
+function pmChecklistTela_(chave) {
+  return pmChecklistTelaCalc_(sheetToObjects(getSheet('planosPM')), sheetToObjects(getSheet('maquinas')),
+                              sheetToObjects(getSheet('modelosItens')), sheetToObjects(getSheet('execItens')), chave, pmHoje_(),
+                              Repo.listar('planejadas'));
+}
+
+// ═════════════════════════════════════════════════════════════════
+// v25 — O.S. PREVENTIVA (PL) gerada pelo motor de PM e concluída pelo checklist
+//   • pmGerarOS_: 10 dias antes do vencimento cria uma PL (Tipo Preventiva, Prioridade 3, Prazo = vencimento) em OS_Planejadas com PM_Chave
+//     = "ID_Maquina|AAAA-MM-DD". Idempotente pela PM_Chave. Atrasadas só dos últimos 30 dias (não inunda no 1º uso). Plano maior absorve o menor.
+//   • Finalizar o checklist conclui a PL por concluirOS (vira OS-xxxx em Ordens_Executadas, com horário/duração). Sem PL ainda, cria na hora.
+//   • Baixa manual de PL de plano é recusada (PM_CHECKLIST): só o checklist conclui.
+//   • Acesso a dados de código novo passa por Repo (hoje Sheets; ponto único de troca para SQL no futuro).
+// ═════════════════════════════════════════════════════════════════
+// Fase de TESTE: geração automática (gatilho) DESLIGADA. Só o botão "Gerar O.S. agora" cria O.S. preventivas.
+// Quando validar tudo e limpar os dados de teste (pmLimparTesteApagar), troque para true, publique e rode pmCriarTriggerPreventivas().
+// A liberação vive em Configuracoes (PM_GERACAO_AUTOMATICA = Sim/Nao), controlada só pelo login admin (painel Planos → Modelos → Abrir itens).
+function pmLiberado_() { return pmCfgGet_('PM_GERACAO_AUTOMATICA').toLowerCase() === 'sim'; }
+var PM_OS_ANTECEDENCIA = 10, PM_OS_JANELA_ATRASO = 30, PM_OS_MAX_POR_RODADA = 60;
+var PM_FREQ_NOME_ = { Q: 'Quinzenal', M: 'Mensal', T: 'Trimestral', S: 'Semestral', A: 'Anual' };
+var PM_CONCLUINDO_ = '';
+
+var Repo = {
+  listar: function(chave) { return sheetToObjects(getSheet(chave)); },
+  inserirComNumero: function(chave, colunaId, prefixo, obj) { return appendComNumero_(chave, colunaId, prefixo, obj); }
+};
+
+function pmOSDescricao_(maquina, chave, freq) { return '[PM ' + chave + '] Preventiva ' + (PM_FREQ_NOME_[freq] || freq) + ' — ' + maquina; }
+
+// Puro. itens = pmPrevisao_().itens; planejadasRows = linhas de OS_Planejadas. Devolve as PL a criar.
+function pmGerarOSCalc_(itens, planejadasRows) {
+  var tem = {};
+  planejadasRows.forEach(function(r) { var k = String(r.PM_Chave === undefined ? '' : r.PM_Chave).trim(); if (k) tem[k] = 1; });
+  var vistos = {};
+  return itens.filter(function(i) {
+    if (i.situacao === 'absorvida' || own_(tem, i.chave) || own_(vistos, i.chave)) return false;
+    vistos[i.chave] = 1; return true;
+  }).map(function(i) {
+    return { chave: i.chave, Sala: i.sala, Maquina: i.maquina, Tag_Maquina: i.tag, Tipo: 'Preventiva', Prioridade: '3', Prazo_Limite: i.venc,
+             Horas_Turno: 10, Descricao_Planejada: pmOSDescricao_(i.maquina, i.chave, i.freq), Status: 'Pendente', PM_Chave: i.chave };
+  });
+}
+
+function pmGerarOS_(usuario) {
+  var hoje = pmHoje_(), prev = pmPrevisao_(PM_OS_ANTECEDENCIA, pmSomaDias_(hoje, -PM_OS_JANELA_ATRASO));
+  if (!prev.ok) return prev;
+  var res = comLock(function() {
+    var c = cabecalho_(getSheet('planejadas'), ['PL_Numero', 'Tipo', 'Status', 'Prazo_Limite', 'PM_Chave']);
+    if (c.falta.length) return erroMigracao_(c.falta, 'OS_Planejadas');
+    var novas = pmGerarOSCalc_(prev.itens, Repo.listar('planejadas')), agora = new Date().toISOString(), criadas = [];
+    novas.slice(0, PM_OS_MAX_POR_RODADA).forEach(function(o) {
+      var chave = o.chave; delete o.chave; o.Criado_Em = agora;
+      var r = Repo.inserirComNumero('planejadas', 'PL_Numero', 'PL-', o);
+      if (!r.ok) throw new Error('Falha ao criar a O.S. de ' + chave + ': ' + (r.error || ''));
+      criadas.push(r.numero);
+    });
+    return { ok: true, criadas: criadas.length, restantes: novas.length - criadas.length, truncadoPrevisao: !!prev.truncado, lista: criadas.slice(0, 50) };
+  });
+  logGravacao(usuario || 'sistema', 'pmGerarOS', 'planejadas', '', res.ok ? 'sucesso' : 'falha', res.error || (res.criadas + ' O.S.'));
+  return res;
+}
+
+// Trigger diário (instalado por pmCriarTriggerPreventivas). Só registra no log.
+function pmGerarOSDiaria() {
+  if (!pmLiberado_()) { Logger.log('Geração automática desligada (PM_GERACAO_AUTOMATICA = Nao). Nada criado.'); return; }
+  var r = pmGerarOS_('trigger');
+  var txt = r.ok ? ('O.S. preventivas criadas: ' + r.criadas + (r.restantes ? ' (restam ' + r.restantes + ' para a próxima rodada)' : '')) : ('FALHA: ' + (r.error || ''));
+  Logger.log(txt);
+  try { comLock(function() { pmCfgSet_('PM_ULTIMA_EXECUCAO', agoraTxt_() + ' — ' + txt, 'Último resultado da geração automática de preventivas'); return { ok: true }; }); } catch (e) {}
+}
+
+// Rode UMA vez no editor: instala o gatilho diário (5h). Idempotente: remove o anterior do mesmo nome.
+function pmCriarTriggerPreventivas() {
+  // Alternativa de editor ao botão "Liberar" do painel (mesmo efeito: instala o gatilho e liga a flag). Só use se o painel pedir autorização.
+  pmInstalarTrigger_();
+  comLock(function() { pmCfgSet_('PM_GERACAO_AUTOMATICA', 'Sim', 'Geração automática de O.S. preventivas (Sim/Nao)'); pmCfgSet_('PM_LIBERADO_POR', 'editor em ' + agoraTxt_(), 'Quem liberou a geração automática'); return { ok: true }; });
+  Logger.log('Gatilho diário de O.S. preventivas instalado (5h) e geração automática LIGADA.');
+}
+function pmInstalarTrigger_() {
+  ScriptApp.getProjectTriggers().forEach(function(t) { if (t.getHandlerFunction() === 'pmGerarOSDiaria') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('pmGerarOSDiaria').timeBased().everyDays(1).atHour(5).inTimezone(PM_TZ).create();
+}
+function pmRemoverTrigger_() {
+  var n = 0;
+  ScriptApp.getProjectTriggers().forEach(function(t) { if (t.getHandlerFunction() === 'pmGerarOSDiaria') { ScriptApp.deleteTrigger(t); n++; } });
+  return n;
+}
+
+// ── Limpeza dos dados de TESTE de preventiva (só enquanto PM_GERACAO_AUTOMATICA = false) ──
+// Apaga: O.S. planejadas de plano (PM_Chave) e as corretivas abertas por checklist ("[PM ..."), as O.S. executadas geradas por elas
+// e TODAS as linhas de ExecucaoItens. Fotos no Drive não são apagadas. Rode primeiro pmLimparTestePreview() (só conta).
+function pmLimpezaCalc_(pl, ord, ex) {
+  function ix(a, n) { return a.length ? a[0].indexOf(n) : -1; }
+  var iN = ix(pl, 'PL_Numero'), iC = ix(pl, 'PM_Chave'), iD = ix(pl, 'Descricao_Planejada');
+  var rPL = [], nums = {};
+  for (var i = 1; i < pl.length; i++) {
+    var ch = String(pl[i][iC] === undefined ? '' : pl[i][iC]).trim(), de = String(pl[i][iD] === undefined ? '' : pl[i][iD]);
+    if (ch || de.indexOf('[PM ') === 0) { rPL.push(i + 1); nums[String(pl[i][iN]).trim()] = 1; }
+  }
+  var iR = ix(ord, 'OS_Origem_Ref'), rOrd = [];
+  for (var j = 1; j < ord.length; j++) if (own_(nums, String(ord[j][iR]).trim())) rOrd.push(j + 1);
+  var iE = ix(ex, 'ID_Exec'), rEx = [];
+  for (var k = 1; k < ex.length; k++) if (String(ex[k][iE] === undefined ? '' : ex[k][iE]).trim()) rEx.push(k + 1);
+  return { pl: rPL, ord: rOrd, ex: rEx };
+}
+function pmLimparTeste_(real) {
+  if (pmLiberado_()) return { ok: false, error: 'Bloqueado: a geração automática já está liberada. Pause-a antes de limpar.' };
+  return comLock(function() {
+    var shP = getSheet('planejadas'), shO = getSheet('ordens'), shE = getSheet('execItens');
+    var dE = shE.getDataRange().getValues();
+    var c = pmLimpezaCalc_(shP.getDataRange().getValues(), shO.getDataRange().getValues(), dE);
+    var fotos = pmFotosDeLinhas_(dE, c.ex);
+    if (real) {
+      [[shE, c.ex], [shO, c.ord], [shP, c.pl]].forEach(function(par) {
+        par[1].slice().sort(function(a, b) { return b - a; }).forEach(function(n) {
+          try { par[0].deleteRow(n); } catch (e) { par[0].getRange(n, 1, 1, par[0].getLastColumn()).clearContent(); }
+        });
+      });
+    }
+    var apagadas = 0;
+    if (real) fotos.forEach(function(u) {
+      try { DriveApp.getFileById(u.split('/d/')[1].split('/')[0]).setTrashed(true); apagadas++; } catch (e) {}
+    });
+    return { ok: true, real: !!real, planejadas: c.pl.length, executadas: c.ord.length, execItens: c.ex.length, fotos: fotos.length, fotosLixeira: apagadas };
+  });
+}
+// Puro. Fotos (URLs do Drive, sem repetir) das linhas de ExecucaoItens indicadas (n° de linha 1-based, cabeçalho = 1).
+function pmFotosDeLinhas_(dados, linhas) {
+  var iF = dados.length ? dados[0].indexOf('Foto_URL') : -1, vistos = {}, out = [];
+  if (iF < 0) return out;
+  linhas.forEach(function(n) {
+    pmFotosLista_(dados[n - 1][iF]).forEach(function(u) { if (!own_(vistos, u)) { vistos[u] = 1; out.push(u); } });
+  });
+  return out;
+}
+function pmLimparTestePreview() { Logger.log(JSON.stringify(pmLimparTeste_(false))); }
+function pmLimparTesteApagar() { var r = pmLimparTeste_(true); Logger.log(JSON.stringify(r)); logGravacao('editor', 'pmLimparTeste', 'planejadas', '', r.ok ? 'sucesso' : 'falha', r.error || JSON.stringify(r)); }
+
+
+
+// ═════════════════════════════════════════════════════════════════
+// v26 — Ferramentas exclusivas do login "admin", ativos ocultos, liberação das preventivas
+// ═════════════════════════════════════════════════════════════════
+function pmEhSuper_(sess) { return !!sess && sess.tipo === P_ADM && String(sess.login || '').trim().toLowerCase() === 'admin'; }
+
+function pmCfgGet_(chave) {
+  var v = '';
+  Repo.listar('configuracoes').forEach(function(x) { if (String(x.Chave).trim() === chave) v = String(x.Valor === undefined || x.Valor === null ? '' : x.Valor); });
+  return v;
+}
+// Só dentro de comLock. Atualiza a ÚLTIMA linha da chave ou cria uma.
+function pmCfgSet_(chave, valor, desc) {
+  var sh = getSheet('configuracoes'), data = sh.getDataRange().getValues(), h = data[0];
+  var iC = h.indexOf('Chave'), iV = h.indexOf('Valor'), iD = h.indexOf('Descricao'), iA = h.indexOf('Atualizado_Em'), alvo = -1;
+  for (var i = 1; i < data.length; i++) if (String(data[i][iC]).trim() === chave) alvo = i + 1;
+  var agora = new Date().toISOString();
+  if (alvo > 0) {
+    sh.getRange(alvo, iV + 1).setValue(valor);
+    if (iA >= 0) sh.getRange(alvo, iA + 1).setValue(agora);
+  } else {
+    var linha = h.map(function(c) { return c === 'Chave' ? chave : c === 'Valor' ? valor : c === 'Descricao' ? (desc || '') : c === 'Atualizado_Em' ? agora : ''; });
+    sh.appendRow(linha);
+  }
+}
+
+// ── Ativos ocultos (só some das telas de preventiva; não afeta abertura de O.S.) ──
+function pmOcultosLer_() {
+  var raw = pmCfgGet_('PM_ATIVOS_OCULTOS'), o = {};
+  if (!raw) return o;
+  try { var j = JSON.parse(raw); if (j && typeof j === 'object' && !Array.isArray(j)) o = j; } catch (e) {}
+  return o;
+}
+// Puro. d = { ids:[...], ocultar:bool, motivo? } | { todos:true, ocultar:false }.
+function pmOcultarCalc_(atual, d, maquinasRows, planosRows, quem, quando) {
+  var novo = {}; Object.keys(atual).forEach(function(k) { novo[k] = atual[k]; });
+  if (d && d.todos === true && d.ocultar === false) { var n = Object.keys(novo).length; return { ok: true, ocultos: {}, alterados: n }; }
+  if (!d || !Array.isArray(d.ids) || !d.ids.length || d.ids.length > 300) return vErro_('Lista de ativos inválida (1 a 300).');
+  if (typeof d.ocultar !== 'boolean') return vErro_('Informe ocultar true/false.');
+  var existe = {}; maquinasRows.forEach(function(m) { existe[String(m.ID_Maquina).trim()] = 1; });
+  var comPlano = {}; planosRows.forEach(function(p) { if (ativoSim_(p.Ativo)) comPlano[String(p.ID_Maquina).trim()] = 1; });
+  var motivo = String(d.motivo === undefined || d.motivo === null ? '' : d.motivo).replace(/\s+/g, ' ').trim().slice(0, 80);
+  var alt = 0, bloqueados = [];
+  for (var i = 0; i < d.ids.length; i++) {
+    var id = String(d.ids[i]).trim();
+    if (!id || !own_(existe, id)) return vErro_('Ativo não existe: ' + id);
+    if (d.ocultar) {
+      if (own_(comPlano, id)) { bloqueados.push(id); continue; }
+      if (!own_(novo, id)) alt++;
+      novo[id] = { motivo: motivo, por: quem || '', em: quando || '' };
+    } else if (own_(novo, id)) { delete novo[id]; alt++; }
+  }
+  if (bloqueados.length && !alt) return vErro_('Ativo com plano ativo não pode ser ocultado: ' + bloqueados.join(', ') + '. Desative o plano antes.');
+  return { ok: true, ocultos: novo, alterados: alt, bloqueados: bloqueados };
+}
+function pmOcultar(sess, d) {
+  var res = comLock(function() {
+    var r = pmOcultarCalc_(pmOcultosLer_(), d, Repo.listar('maquinas'), Repo.listar('planosPM'), sess ? sess.nome : '', agoraTxt_());
+    if (!r.ok) return r;
+    pmCfgSet_('PM_ATIVOS_OCULTOS', JSON.stringify(r.ocultos), 'Ativos ocultos das telas de preventiva (JSON)');
+    return { ok: true, alterados: r.alterados, bloqueados: r.bloqueados || [], ocultos: r.ocultos };
+  });
+  logGravacao(sess ? sess.nome : '', 'pmOcultar', 'configuracoes', '', res.ok ? 'sucesso' : 'falha', res.error || (res.alterados + ' ativo(s)'));
+  return res;
+}
+
+// ── Painel do admin: prévia → confirmação digitada → execução ──
+var PM_FRASES_ = { limpar_testes: 'APAGAR TESTE', apagar_modelo: 'APAGAR ITENS', liberar: 'LIBERAR', pausar: 'PAUSAR', renomear_modelo: 'RENOMEAR' };
+
+// Puro. ctx = { limpeza:{pl,ord,ex}, colsFalta:[], planos:[...], itens:[...], exec:n, simulacao:{novas,amostra}, trigger:bool }.
+function pmProntidaoCalc_(ctx) {
+  var bloq = [], av = [], ok = [];
+  var nTeste = ctx.limpeza.pl.length + ctx.limpeza.ord.length + ctx.limpeza.ex.length;
+  if (nTeste) bloq.push('Ainda há dados de teste (' + ctx.limpeza.pl.length + ' O.S. planejada(s), ' + ctx.limpeza.ord.length + ' executada(s), ' + ctx.limpeza.ex.length + ' linha(s) de execução). Use “Limpar testes de execução”.'); else ok.push('Nenhum dado de teste de execução.');
+  if (ctx.colsFalta.length) bloq.push('Faltam colunas no banco (' + ctx.colsFalta.join(', ') + '). Rode pmCriarAbas().'); else ok.push('Colunas do banco conferem.');
+  var ativos = ctx.planos.filter(function(p) { return ativoSim_(p.Ativo); });
+  if (!ativos.length) bloq.push('Nenhum plano ativo de manutenção.'); else ok.push(ativos.length + ' plano(s) ativo(s).');
+  var aprov = {}, rasc = {};
+  ctx.itens.forEach(function(i) {
+    if (!ativoSim_(i.Ativo)) return;
+    var m = String(i.Modelo).trim(), st = pmStatusItem_(i.Status);
+    if (st === 'Aprovado') aprov[m] = (aprov[m] || 0) + 1; else rasc[m] = (rasc[m] || 0) + 1;
+  });
+  var usados = {}; ativos.forEach(function(p) { usados[String(p.Modelo).trim()] = 1; });
+  var semAprov = Object.keys(usados).filter(function(m) { return !aprov[m]; });
+  var comRasc = Object.keys(usados).filter(function(m) { return rasc[m]; });
+  if (semAprov.length) av.push(semAprov.length + ' modelo(s) em uso sem item aprovado: ' + semAprov.slice(0, 5).join('; ') + (semAprov.length > 5 ? '…' : '') + ' (a O.S. sai com checklist vazio).');
+  if (comRasc.length) av.push(comRasc.length + ' modelo(s) em uso ainda com item em Rascunho/Revisão (não entram no checklist).');
+  if (ctx.simulacao.novas > PM_OS_MAX_POR_RODADA) av.push('A 1ª rodada criaria ' + ctx.simulacao.novas + ' O.S.; o limite por rodada é ' + PM_OS_MAX_POR_RODADA + ' (o resto sai nos dias seguintes).');
+  return { pronto: bloq.length === 0, bloqueios: bloq, avisos: av, ok: ok };
+}
+
+function pmAdminContexto_() {
+  var shP = getSheet('planejadas'), shO = getSheet('ordens'), shE = getSheet('execItens');
+  var limpeza = pmLimpezaCalc_(shP.getDataRange().getValues(), shO.getDataRange().getValues(), shE.getDataRange().getValues());
+  var falta = [];
+  [['modelosItens', SCHEMAS.ModelosItens], ['planejadas', ['PL_Numero', 'PM_Chave']]].forEach(function(p) { falta = falta.concat(cabecalho_(getSheet(p[0]), p[1]).falta); });
+  var prev = pmPrevisao_(PM_OS_ANTECEDENCIA, pmSomaDias_(pmHoje_(), -PM_OS_JANELA_ATRASO)), novas = [];
+  if (prev.ok) novas = pmGerarOSCalc_(prev.itens, Repo.listar('planejadas'));
+  var trig = false;
+  try { ScriptApp.getProjectTriggers().forEach(function(t) { if (t.getHandlerFunction() === 'pmGerarOSDiaria') trig = true; }); } catch (e) {}
+  return { limpeza: limpeza, colsFalta: falta, planos: Repo.listar('planosPM'), itens: Repo.listar('modelosItens'), trigger: trig,
+           simulacao: { novas: novas.length, amostra: novas.slice(0, 8).map(function(o) { return o.Descricao_Planejada + ' (prazo ' + o.Prazo_Limite + ')'; }), erro: prev.ok ? '' : (prev.error || '') } };
+}
+
+function pmAdminEstado_() {
+  var ctx = pmAdminContexto_(), lib = pmLiberado_();
+  return { ok: true, liberado: lib, trigger: ctx.trigger, liberadoPor: pmCfgGet_('PM_LIBERADO_POR'), ultimaExecucao: pmCfgGet_('PM_ULTIMA_EXECUCAO'),
+           prontidao: pmProntidaoCalc_(ctx), simulacao: ctx.simulacao,
+           testes: { planejadas: ctx.limpeza.pl.length, executadas: ctx.limpeza.ord.length, execItens: ctx.limpeza.ex.length } };
+}
+
+function pmModeloLinhas_(itensRows, modelo) {
+  var alvo = normLower_(modelo).replace(/\s+/g, ' ').trim(), n = 0;
+  itensRows.forEach(function(r) { if (normLower_(r.Modelo).replace(/\s+/g, ' ').trim() === alvo) n++; });
+  return n;
+}
+
+// Prévia: devolve o que SERÁ feito, um token (5 min) e a frase que o admin tem de digitar.
+function pmAdminPreview(sess, d) {
+  var acao = String(d && d.acao || '');
+  if (!own_(PM_FRASES_, acao)) return vErro_('Ação inválida.');
+  var info = { ok: true, acao: acao, frase: PM_FRASES_[acao] }, lib = pmLiberado_(), modelo = '';
+  if (acao === 'limpar_testes') {
+    if (lib) return vErro_('Bloqueado: a geração automática está liberada. Pause-a antes.');
+    var c = pmLimparTeste_(false); if (!c.ok) return c;
+    info.contagem = { planejadas: c.planejadas, executadas: c.executadas, execItens: c.execItens, fotos: c.fotos };
+  } else if (acao === 'apagar_modelo') {
+    if (lib) return vErro_('Bloqueado: a geração automática está liberada. Pause-a antes.');
+    modelo = String(d.modelo || '').trim(); if (!modelo) return vErro_('Informe o modelo.');
+    var itens = Repo.listar('modelosItens'), n = pmModeloLinhas_(itens, modelo);
+    if (!n) return vErro_('Modelo sem itens.');
+    var alvo = normLower_(modelo).replace(/\s+/g, ' ').trim(), ex = 0;
+    Repo.listar('execItens').forEach(function(r) { if (normLower_(r.Modelo).replace(/\s+/g, ' ').trim() === alvo) ex++; });
+    if (ex) return vErro_('Este modelo já tem ' + ex + ' linha(s) de execução. Rode “Limpar testes de execução” primeiro.');
+    var pl = 0; Repo.listar('planosPM').forEach(function(p) { if (ativoSim_(p.Ativo) && normLower_(p.Modelo).replace(/\s+/g, ' ').trim() === alvo) pl++; });
+    info.contagem = { itens: n, planosAtivos: pl }; info.modelo = modelo;
+  } else if (acao === 'renomear_modelo') {
+    modelo = String(d.modelo || '').trim();
+    var rn = pmRenomearContar_(modelo, d.novo); if (!rn.ok) return rn;
+    info.contagem = rn.contagem; info.modelo = modelo; info.novo = rn.novo;
+  } else if (acao === 'liberar') {
+    if (lib) return vErro_('Já está liberado.');
+    var est = pmAdminEstado_(); if (!est.prontidao.pronto) return { ok: false, code: 'VALIDATION', error: 'Há pendências que impedem a liberação.', estado: est };
+    info.contagem = { simulacao: est.simulacao.novas };
+  } else if (acao === 'pausar') {
+    if (!lib) return vErro_('Já está pausado.');
+  }
+  var tk = Utilities.getUuid().replace(/-/g, '');
+  CacheService.getScriptCache().put('pmadm_' + tk, JSON.stringify({ acao: acao, modelo: modelo, novo: info.novo || '', c: info.contagem || {}, login: sess.login }), 300);
+  info.token = tk;
+  return info;
+}
+
+function pmAdminExecutar(sess, d) {
+  var acao = String(d && d.acao || ''), tk = String(d && d.token || '');
+  if (!own_(PM_FRASES_, acao) || !/^[0-9a-f]{32}$/.test(tk)) return vErro_('Pedido inválido. Abra a prévia de novo.');
+  var cache = CacheService.getScriptCache(), raw = cache.get('pmadm_' + tk);
+  if (!raw) return vErro_('A confirmação expirou (5 min). Abra a prévia de novo.');
+  var t; try { t = JSON.parse(raw); } catch (e) { return vErro_('Confirmação inválida.'); }
+  if (t.acao !== acao || String(t.login) !== String(sess.login)) return vErro_('Confirmação não confere com a ação.');
+  if (String(d.frase || '').trim() !== PM_FRASES_[acao]) return vErro_('Frase de confirmação incorreta. Digite exatamente: ' + PM_FRASES_[acao]);
+  if ((acao === 'apagar_modelo' || acao === 'renomear_modelo') && String(d.modelo || '').trim() !== t.modelo) return vErro_('Modelo não confere com a prévia.');
+  cache.remove('pmadm_' + tk); // uso único
+  var res;
+  if (acao === 'limpar_testes') {
+    var c = pmLimparTeste_(false);
+    if (!c.ok) return c;
+    if (c.planejadas !== t.c.planejadas || c.executadas !== t.c.executadas || c.execItens !== t.c.execItens) return vErro_('Os dados mudaram desde a prévia. Nada foi apagado; abra a prévia de novo.');
+    res = pmLimparTeste_(true);
+  } else if (acao === 'apagar_modelo') {
+    res = comLock(function() {
+      if (pmLiberado_()) return vErro_('Bloqueado: a geração automática está liberada.');
+      var sh = getSheet('modelosItens'), data = sh.getDataRange().getValues(), h = data[0], iM = h.indexOf('Modelo');
+      var alvo = normLower_(t.modelo).replace(/\s+/g, ' ').trim(), linhas = [];
+      for (var i = 1; i < data.length; i++) if (normLower_(data[i][iM]).replace(/\s+/g, ' ').trim() === alvo) linhas.push(i + 1);
+      if (linhas.length !== t.c.itens) return vErro_('Os itens mudaram desde a prévia (' + linhas.length + ' ≠ ' + t.c.itens + '). Nada foi apagado.');
+      var ex = 0; Repo.listar('execItens').forEach(function(r) { if (normLower_(r.Modelo).replace(/\s+/g, ' ').trim() === alvo) ex++; });
+      if (ex) return vErro_('O modelo ganhou execuções. Nada foi apagado.');
+      linhas.sort(function(a, b) { return b - a; }).forEach(function(n) { try { sh.deleteRow(n); } catch (e) { sh.getRange(n, 1, 1, sh.getLastColumn()).clearContent(); } });
+      return { ok: true, apagados: linhas.length, modelo: t.modelo };
+    });
+  } else if (acao === 'renomear_modelo') {
+    res = pmRenomearAplicar_(t.modelo, t.novo, t.c);
+  } else if (acao === 'liberar') {
+    var est = pmAdminEstado_();
+    if (!est.prontidao.pronto) return { ok: false, code: 'VALIDATION', error: 'Há pendências que impedem a liberação.', estado: est };
+    try { pmInstalarTrigger_(); }
+    catch (e) { return vErro_('Não consegui criar o gatilho (' + e + '). Se for autorização, rode pmCriarTriggerPreventivas() uma vez no editor do Apps Script e aceite as permissões.'); }
+    res = comLock(function() {
+      pmCfgSet_('PM_GERACAO_AUTOMATICA', 'Sim', 'Geração automática de O.S. preventivas (Sim/Nao)');
+      pmCfgSet_('PM_LIBERADO_POR', sess.nome + ' em ' + agoraTxt_(), 'Quem liberou a geração automática');
+      return { ok: true, liberado: true };
+    });
+    if (!res.ok) { try { pmRemoverTrigger_(); } catch (e2) {} }
+  } else if (acao === 'pausar') {
+    var rem = 0; try { rem = pmRemoverTrigger_(); } catch (e3) { return vErro_('Não consegui remover o gatilho (' + e3 + ').'); }
+    res = comLock(function() {
+      pmCfgSet_('PM_GERACAO_AUTOMATICA', 'Nao', 'Geração automática de O.S. preventivas (Sim/Nao)');
+      pmCfgSet_('PM_LIBERADO_POR', 'pausado por ' + sess.nome + ' em ' + agoraTxt_(), 'Quem liberou a geração automática');
+      return { ok: true, liberado: false, gatilhosRemovidos: rem };
+    });
+  }
+  logGravacao(sess.nome, 'pmAdmin:' + acao, 'planejadas', t.modelo || '', res && res.ok ? 'sucesso' : 'falha', (res && (res.error || JSON.stringify(res))) || '');
+  return res;
+}
+
+// Pós-checklist: conclui a PL da ocorrência (cria se não existir). Idempotente.
+function pmConcluirOSDoPlano_(sess, d, chave, canon, feitaEm, res, fotos) {
+  var pl = null;
+  Repo.listar('planejadas').forEach(function(r) { if (String(r.PM_Chave === undefined ? '' : r.PM_Chave).trim() === chave) pl = r; });
+  if (pl && ehConcluida_(pl.Status)) return { ok: true, numero: String(pl.PL_Numero), jaConcluida: true };
+  if (!pl) {
+    var info = res._info;
+    if (!info) return { ok: false, error: 'O.S. do plano não encontrada e sem dados para criar. Rode a geração de O.S. e finalize de novo.' };
+    var cr = comLock(function() {
+      var o = { Sala: info.sala, Maquina: info.maquina, Tag_Maquina: info.tag, Tipo: 'Preventiva', Prioridade: '3', Prazo_Limite: chave.split('|')[1],
+                Horas_Turno: 10, Descricao_Planejada: pmOSDescricao_(info.maquina, chave, info.freq), Status: 'Pendente', Criado_Em: new Date().toISOString(), PM_Chave: chave };
+      var r = Repo.inserirComNumero('planejadas', 'PL_Numero', 'PL-', o);
+      return r.ok ? { ok: true, numero: r.numero } : { ok: false, error: r.error || 'Falha ao criar a O.S.' };
+    });
+    if (!cr.ok) return cr;
+    pl = { PL_Numero: cr.numero };
+  }
+  var corr = (res.corretivas || []).map(function(c) { return c.os; });
+  var desc = 'Preventiva executada pelo checklist ' + chave + '. ' + (corr.length ? 'Corretivas abertas: ' + corr.join(', ') + '.' : 'Sem pendências.');
+  PM_CONCLUINDO_ = chave;
+  var r2;
+  try {
+    r2 = concluirOS(sess, { tipo: 'plan', numero: String(pl.PL_Numero), manutentor: canon, desc: desc, data: feitaEm, ini: d.ini, fim: d.fim,
+                            viradaMeiaNoite: d.viradaMeiaNoite === true, parada: 0, semParada: true, fotos: fotos || [], usuario: sess ? sess.nome : '' });
+  } finally { PM_CONCLUINDO_ = ''; }
+  return r2 && r2.ok ? { ok: true, numero: String(pl.PL_Numero), os: r2.numero } : { ok: false, numero: String(pl.PL_Numero), error: (r2 && r2.error) || 'Falha ao concluir a O.S.' };
+}
+
+
+// Rodar UMA vez no editor do Apps Script: apaga os gatilhos (triggers) dos geradores antigos que foram removidos.
+// Um gatilho cujo função não existe mais só gera erro diário por e-mail. Só mexe nos nomes listados abaixo.
+function pmRemoverTriggersAntigos() {
+  var alvo = ['rodarGeracaoPreventivasDiaria', 'gerarPreventivasAutomaticas', 'agendarPreventivasReal'];
+  var apagados = 0;
+  ScriptApp.getProjectTriggers().forEach(function(t) {
+    if (alvo.indexOf(t.getHandlerFunction()) >= 0) { ScriptApp.deleteTrigger(t); apagados++; Logger.log('🗑 trigger removido: ' + t.getHandlerFunction()); }
+  });
+  Logger.log('✅ ' + apagados + ' trigger(s) removido(s).');
 }
 
 // ── Importador dos modelos (3b) — v19 ────────────────────────────────────────
 // Lê a planilha preenchida pelo PCM (Google Sheets, aba "Itens") e grava em ModelosItens com a MESMA regra do servidor.
 // Tudo ou nada POR MODELO: um erro em qualquer linha de um modelo deixa o modelo inteiro de fora (checklist pela metade engana).
-// Idempotente por ID_Item. Nunca apaga linha: "APAGAR" na Obs_PCM vira Ativo = Nao. Texto livre na Obs_PCM NÃO altera a Descricao.
+// Idempotente por ID_Item. Nunca apaga linha: "APAGAR" na Obs_PCM vira Ativo = Nao. v24: texto livre da Obs_PCM e a Seguranca_EPI são GRAVADOS nas colunas próprias (não alteram a Descricao).
 // v19: item NOVO entra como Rascunho (só vai ao motor depois de Em revisao → Aprovado). Item existente cujo conteúdo muda volta p/ Rascunho.
 //   Colunas da planilha: Freq (definida pelo PCM → Freq_Origem 'PCM') e/ou Freq_Sugerida (→ Freq com Freq_Origem 'Sugerida').
 var PM_IMPORT_PLANILHA_ID  = '';    // cole aqui o ID da planilha do PCM (Google Sheets) antes de rodar
@@ -3413,16 +3555,18 @@ function pmImportarCalc_(fonte, existentes, opts) {
       else ignoradas.push({ linha: linha, id: id, motivo: 'APAGAR: não importado' });
       return;
     }
-    if (obs) {
-      if (opts.obsViraDescricao) desc = pmLimparTexto_(obs, opts.correcoes);
-      else avisos.push({ linha: linha, id: id, motivo: 'Obs_PCM tem texto e NÃO foi aplicada: "' + obs.substring(0, 80) + '"' });
-    }
+    if (obs && opts.obsViraDescricao) desc = pmLimparTexto_(obs, opts.correcoes);
+    // v24: Obs_PCM agora é GRAVADA na coluna Obs_PCM (nota do manual/PCM); coluna ausente na planilha = não mexe no que já existe.
+    var obsImp = r.Obs_PCM === undefined ? undefined : pmTxt_(r.Obs_PCM);
+    if (obsImp !== undefined && obsImp.length > 500) falhas.push('Obs_PCM acima de 500 caracteres');
+    var segImp = r.Seguranca_EPI === undefined ? undefined : pmTxt_(r.Seguranca_EPI);
+    if (segImp !== undefined && segImp.length > 500) falhas.push('Seguranca_EPI acima de 500 caracteres');
     if (desc.length < 3 || desc.length > 500) falhas.push('Descricao vazia ou acima de 500 caracteres');
     var sisImp = r.Sistema === undefined ? undefined : pmTxt_(r.Sistema);
     if (sisImp !== undefined && sisImp.length > 60) falhas.push('Sistema acima de 60 caracteres');
     if (falhas.length) { erros.push({ linha: linha, id: id, modelo: modelo, motivo: falhas.join('; ') }); return; }
     if (/(^|\s)([a-zA-ZÀ-ÿ]{3,})\s+\2(\s|$)/i.test(desc)) avisos.push({ linha: linha, id: id, motivo: 'Palavra repetida na descrição (confira a digitação): "' + desc.substring(0, 80) + '"' });
-    validas.push({ linha: linha, id: id, modelo: modelo, obj: { ID_Item: id, Modelo: modelo, Disciplina: disc, Ordem: ordem, Descricao: desc, Ativo: ativo, Freq: freqTxt }, origem: origem, sis: sisImp });
+    validas.push({ linha: linha, id: id, modelo: modelo, obj: { ID_Item: id, Modelo: modelo, Disciplina: disc, Ordem: ordem, Descricao: desc, Ativo: ativo, Freq: freqTxt }, origem: origem, sis: sisImp, obsN: obsImp, segN: segImp });
   });
 
   // Duplicados dentro do mesmo modelo + disciplina (só linhas válidas, não APAGAR).
@@ -3458,15 +3602,19 @@ function pmImportarCalc_(fonte, existentes, opts) {
     if (x.apagar) { if (normLower_(ex[x.id].Ativo) !== 'nao') apagar.push(x.id); else iguais++; return; }
     var a = ex[x.id];
     if (x.sis !== undefined) x.obj.Sistema = x.sis; // coluna Sistema ausente na planilha = não mexe no que já existe
+    if (x.obsN !== undefined) x.obj.Obs_PCM = x.obsN;
+    if (x.segN !== undefined) x.obj.Seguranca_EPI = x.segN;
     if (!a) {
       x.obj.Status = 'Rascunho'; x.obj.Freq_Origem = x.origem; x.obj.Aprovado_Por = ''; x.obj.Aprovado_Em = '';
       novos.push(x.obj); return;
     }
     var freqMudou = String(a.Freq).trim().toUpperCase() !== x.obj.Freq;
     var conteudoMudou = String(a.Modelo).trim() !== x.obj.Modelo || normLower_(a.Disciplina) !== normLower_(x.obj.Disciplina) ||
-                        String(a.Descricao).trim() !== x.obj.Descricao || freqMudou;
+                        String(a.Descricao).trim() !== x.obj.Descricao || freqMudou ||
+                        (x.obj.Seguranca_EPI !== undefined && pmTxt_(a.Seguranca_EPI) !== x.obj.Seguranca_EPI); // v24: segurança mudou = revisar de novo
     var outrosMudou = Number(a.Ordem) !== x.obj.Ordem || normLower_(a.Ativo || 'sim') !== normLower_(x.obj.Ativo) ||
-                      (x.obj.Sistema !== undefined && pmTxt_(a.Sistema) !== x.obj.Sistema); // Sistema: só agrupamento, não volta p/ Rascunho
+                      (x.obj.Sistema !== undefined && pmTxt_(a.Sistema) !== x.obj.Sistema) || // Sistema: só agrupamento, não volta p/ Rascunho
+                      (x.obj.Obs_PCM !== undefined && pmTxt_(a.Obs_PCM) !== x.obj.Obs_PCM);
     if (!conteudoMudou && !outrosMudou) { iguais++; return; }
     if (freqMudou) x.obj.Freq_Origem = x.origem;
     if (conteudoMudou && pmStatusItem_(a.Status) !== 'Rascunho') {
@@ -3485,10 +3633,11 @@ function pmImportarCalc_(fonte, existentes, opts) {
            voltamRascunho: voltamRascunho, foraDoFiltro: foraDoFiltro, sugeridas: sugeridas, avisosGlobais: avisosGlobais };
 }
 
-function pmImportarLer_() {
-  if (!PM_IMPORT_PLANILHA_ID) throw new Error('Preencha PM_IMPORT_PLANILHA_ID com o ID da planilha do PCM.');
-  var sh = SpreadsheetApp.openById(PM_IMPORT_PLANILHA_ID).getSheetByName(PM_IMPORT_ABA);
-  if (!sh) throw new Error('A planilha não tem a aba "' + PM_IMPORT_ABA + '".');
+function pmImportarLer_(planilhaId, aba) {
+  planilhaId = planilhaId || PM_IMPORT_PLANILHA_ID; aba = aba || PM_IMPORT_ABA;
+  if (!planilhaId) throw new Error('Preencha PM_IMPORT_PLANILHA_ID com o ID da planilha do PCM.');
+  var sh = SpreadsheetApp.openById(planilhaId).getSheetByName(aba);
+  if (!sh) throw new Error('A planilha não tem a aba "' + aba + '".');
   var v = sh.getDataRange().getValues(), h = v[0].map(function(c) { return String(c).trim(); });
   ['ID_Item', 'Modelo', 'Disciplina', 'Ordem', 'Descricao'].forEach(function(c) {
     if (h.indexOf(c) < 0) throw new Error('Coluna ausente na planilha do PCM: ' + c);
@@ -3519,12 +3668,12 @@ function pmImportarModelosPreview() {
   pmImportarLog_(r, false);
 }
 
-function pmImportarModelosReal() {
-  var fonte = pmImportarLer_();
-  var res = comLock(function() {
+// Grava (com trava). Usado pelo editor (pmImportarModelosReal) e pelo app (pmImportarApp).
+function pmImportarGravar_(fonte, opts) {
+  return comLock(function() {
     var sh = getSheet('modelosItens'), c = cabecalho_(sh, SCHEMAS.ModelosItens);
     if (c.falta.length) return erroMigracao_(c.falta, 'ModelosItens');
-    var r = pmImportarCalc_(fonte, sheetToObjects(sh), pmImportarOpts_());
+    var r = pmImportarCalc_(fonte, sheetToObjects(sh), opts);
     var dados = sh.getDataRange().getValues(), h = dados[0], iId = h.indexOf('ID_Item'), iAt = h.indexOf('Ativo'), pos = {};
     var iAe = h.indexOf('Aprovado_Em');
     for (var i = 1; i < dados.length; i++) pos[String(dados[i][iId]).trim()] = i;
@@ -3539,9 +3688,289 @@ function pmImportarModelosReal() {
     }
     return { ok: true, r: r };
   });
+}
+
+function pmImportarModelosReal() {
+  var res = pmImportarGravar_(pmImportarLer_(), pmImportarOpts_());
   if (!res.ok) { Logger.log('❌ ' + res.error); return; }
   pmImportarLog_(res.r, true);
   logGravacao('editor', 'pmImportarModelos', 'modelosItens', '', 'sucesso', res.r.novos.length + ' novos, ' + res.r.atualizar.length + ' atualizados');
+}
+
+// ── v25 — Importar do Sheets pelo app (PCM → Planos → Modelos → "Importar do Sheets") ──
+// POST pmImportarApp {planilha:<link ou ID>, aba?, modelos?:[nomes], real?:bool}. Sem real = PRÉVIA (nada é gravado).
+// Lê com a conta dona do script: a planilha precisa estar compartilhada com ela. Mesma regra do importador do editor.
+function pmSheetId_(txt) {
+  var t = String(txt === undefined || txt === null ? '' : txt).trim();
+  var m = /\/d\/([A-Za-z0-9_\-]{20,})/.exec(t);
+  if (m) return m[1];
+  return /^[A-Za-z0-9_\-]{20,}$/.test(t) ? t : '';
+}
+function pmImportarModelosDaFonte_(fonte) {
+  var cont = {}, ordem = [];
+  fonte.forEach(function(r) {
+    var id = String(r.ID_Item === undefined ? '' : r.ID_Item).trim();
+    var nome = String(r.Modelo === undefined ? '' : r.Modelo).replace(/\s+/g, ' ').trim();
+    if (!id || !nome) return;
+    if (!own_(cont, nome)) { cont[nome] = 0; ordem.push(nome); }
+    cont[nome]++;
+  });
+  return ordem.map(function(n) { return { nome: n, itens: cont[n] }; });
+}
+function pmImportarResumo_(r) {
+  function lim(a) { return a.slice(0, 40); }
+  return { novos: r.novos.length, sugeridas: r.sugeridas, atualizar: r.atualizar.length, voltamRascunho: r.voltamRascunho.length,
+           apagar: r.apagar.length, iguais: r.iguais, foraPorErro: r.excluidos.length, ignoradas: r.ignoradas.length,
+           modelosComErro: r.modelosComErro, avisosGlobais: r.avisosGlobais,
+           erros: lim(r.erros), avisos: lim(r.avisos), ignoradasLista: lim(r.ignoradas) };
+}
+function pmImportarApp(sess, d) {
+  var id = pmSheetId_(d.planilha);
+  if (!id) return vErro_('Cole o link (ou o ID) da planilha do Google Sheets.');
+  var aba = pmTxt_(d.aba) || PM_IMPORT_ABA;
+  if (aba.length > 60) return vErro_('Nome da aba longo demais.');
+  var mods = [];
+  if (d.modelos !== undefined) {
+    if (!Array.isArray(d.modelos) || d.modelos.length > 100) return vErro_('Lista de modelos inválida.');
+    mods = d.modelos.map(pmTxt_).filter(function(x) { return x; });
+  }
+  if (d.real === true && !mods.length) return vErro_('Marque ao menos um modelo para importar.');
+  var fonte;
+  try { fonte = pmImportarLer_(id, aba); }
+  catch (e) { return vErro_('Não consegui ler a planilha: ' + String(e && e.message ? e.message : e) + ' (confira o link, a aba e se ela está compartilhada com a conta do sistema).'); }
+  var opts = { obsViraDescricao: PM_IMPORT_OBS_VIRA_DESCRICAO, modelos: mods, correcoes: PM_IMPORT_CORRECOES };
+  var lista = pmImportarModelosDaFonte_(fonte);
+  if (d.real !== true) {
+    var r = pmImportarCalc_(fonte, sheetToObjects(getSheet('modelosItens')), opts);
+    return { ok: true, previa: true, modelos: lista, resumo: pmImportarResumo_(r) };
+  }
+  var res = pmImportarGravar_(fonte, opts);
+  if (!res.ok) return res;
+  logGravacao(sess ? sess.nome : 'app', 'pmImportarApp', 'modelosItens', '', 'sucesso', res.r.novos.length + ' novos, ' + res.r.atualizar.length + ' atualizados');
+  return { ok: true, previa: false, modelos: lista, resumo: pmImportarResumo_(res.r) };
+}
+
+// ═════════════════════════════════════════════════════════════════
+// v27 — Gestão: renomear modelo, vínculo ativo→modelo (com planos), capacidade × carga e indicadores
+// ═════════════════════════════════════════════════════════════════
+var PM_ALVOS_MODELO = [['modelosItens', 'Modelo'], ['planosPM', 'Modelo'], ['execItens', 'Modelo'], ['maquinas', 'ModeloPadrao']];
+var PM_CAP_PADRAO = 6, PM_CARGA_SEMANAS = 16, PM_VINC_MAX = 500;
+
+function pmChaveModelo_(v) { return normLower_(v).replace(/\s+/g, ' ').trim(); }
+
+// Lê as 4 abas e devolve as linhas que usam o modelo. Qualquer coluna ausente = erro (renomear pela metade é pior que não renomear).
+function pmRenomearLer_(de) {
+  var alvo = pmChaveModelo_(de), out = [], falta = [];
+  PM_ALVOS_MODELO.forEach(function(a) {
+    var sh = getSheet(a[0]), dados = sh.getDataRange().getValues(), i = (dados[0] || []).indexOf(a[1]);
+    if (i < 0) { falta.push(a[0] + '.' + a[1]); return; }
+    var linhas = [];
+    for (var r = 1; r < dados.length; r++) if (pmChaveModelo_(dados[r][i]) === alvo) linhas.push(r);
+    out.push({ aba: a[0], sh: sh, col: i, dados: dados, linhas: linhas });
+  });
+  return { alvos: out, falta: falta };
+}
+
+// Puro. existentes = nomes de modelos já usados em itens/planos/ativos.
+function pmRenomearValidar_(de, novo, existentes) {
+  var n = pmTxt_(novo);
+  if (!pmTxt_(de)) return vErro_('Informe o modelo atual.');
+  if (!n || n.length > 60) return vErro_('Nome novo vazio ou acima de 60 caracteres.');
+  if (/^[=+\-@]/.test(n)) return vErro_('O nome não pode começar com = + - ou @.');
+  if (n === String(de).trim()) return vErro_('O nome novo é igual ao atual.');
+  var kd = pmChaveModelo_(de), kn = pmChaveModelo_(n);
+  if (kn !== kd && existentes.some(function(e) { return pmChaveModelo_(e) === kn; }))
+    return vErro_('Já existe um modelo com esse nome. Juntar dois modelos não é permitido (duplicaria itens).');
+  return { ok: true, novo: n };
+}
+
+function pmRenomearContar_(de, novo) {
+  var l = pmRenomearLer_(de);
+  if (l.falta.length) return vErro_('Faltam colunas: ' + l.falta.join(', ') + '. Rode pmCriarAbas().');
+  var nomes = [];
+  PM_ALVOS_MODELO.forEach(function(a) { Repo.listar(a[0]).forEach(function(r) { if (String(r[a[1]] || '').trim()) nomes.push(String(r[a[1]]).trim()); }); });
+  var v = pmRenomearValidar_(de, novo, nomes);
+  if (!v.ok) return v;
+  var c = {}; l.alvos.forEach(function(a) { c[a.aba] = a.linhas.length; });
+  if (!l.alvos.some(function(a) { return a.linhas.length; })) return vErro_('Modelo não encontrado: ' + de);
+  return { ok: true, novo: v.novo, contagem: c };
+}
+
+function pmRenomearAplicar_(de, novo, esperado) {
+  return comLock(function() {
+    var chk = pmRenomearContar_(de, novo);
+    if (!chk.ok) return chk;
+    if (JSON.stringify(chk.contagem) !== JSON.stringify(esperado)) return vErro_('Os dados mudaram desde a prévia. Nada foi alterado.');
+    pmRenomearLer_(de).alvos.forEach(function(a) {
+      if (!a.linhas.length) return;
+      var coluna = a.dados.slice(1).map(function(l) { return [l[a.col]]; });
+      a.linhas.forEach(function(r) { coluna[r - 1][0] = chk.novo; });
+      a.sh.getRange(2, a.col + 1, coluna.length, 1).setValues(coluna);
+    });
+    return { ok: true, de: de, novo: chk.novo, contagem: chk.contagem };
+  });
+}
+
+// ── Vínculo ativo → modelo ──
+// Puro. linhas = [{linha, id, modelo}]; modo 'menor' = a 1ª O.S. é só a menor frequência; 'completa' = todas na mesma data.
+function pmVinculoCalc_(linhas, maquinas, planos, itens, opts, agora) {
+  var maqPor = {}; maquinas.forEach(function(m) { maqPor[String(m.ID_Maquina).trim()] = m; });
+  var nomes = pmNomesModelos_(itens, []), porModelo = {};
+  nomes.forEach(function(n) { porModelo[pmChaveModelo_(n)] = n; });
+  var erros = [], pulados = [], validos = [], vistos = {}, semModelo = 0;
+  linhas.forEach(function(x) {
+    var mod = pmTxt_(x.modelo), id = pmTxt_(x.id);
+    if (!id) return;
+    if (!mod || mod === '—' || pmChaveModelo_(mod) === 'sem modelo') { semModelo++; return; }
+    function erro(m) { erros.push({ linha: x.linha, id: id, motivo: m }); }
+    if (own_(vistos, id)) return erro('ativo repetido na planilha');
+    vistos[id] = 1;
+    var m = own_(maqPor, id) ? maqPor[id] : null;
+    if (!m) return erro('ativo não existe');
+    if (!ativoSim_(m.Ativo)) return erro('ativo inativo');
+    var k = pmChaveModelo_(mod);
+    if (!own_(porModelo, k)) return erro('modelo sem itens cadastrados: ' + mod);
+    if (Object.keys(pmPlanoAtivoDe_(planos, id)).length) { pulados.push({ id: id, motivo: 'já tem plano (não alterado)' }); return; }
+    var freqs = PM_FREQS.filter(function(f) {
+      return itens.some(function(i) { return ativoSim_(i.Ativo) && pmChaveModelo_(i.Modelo) === k && String(i.Freq).trim() === f; });
+    });
+    validos.push({ id: id, maq: m, modelo: porModelo[k], freqs: freqs });
+  });
+  // Criticidade 1 primeiro; empate mantém a ordem da planilha.
+  validos.forEach(function(v, i) { v.ord = i; v.crit = Number(v.maq.Criticidade) || 9; });
+  validos.sort(function(a, b) { return (a.crit - b.crit) || (a.ord - b.ord); });
+
+  var ops = [], k2 = 0, semFreq = 0, amostra = [], ultima = '';
+  if (opts.criarPlanos) {
+    validos.forEach(function(v) {
+      if (!v.freqs.length) { semFreq++; return; }
+      var base = pmSomaDiasUteis_(opts.inicio, Math.floor(k2 / opts.porDia));
+      var entradas = v.freqs.map(function(f, i) {
+        return { Freq: f, Primeira: (opts.modo === 'menor' && i > 0) ? pmSomaDias_(base, PMMotor.CICLO[f]) : base, Ativo: 'Sim' };
+      });
+      var r = pmPlanosSalvarCalc_(planos, v.maq, { modelo: v.modelo, planos: entradas }, nomes, agora);
+      if (!r.ok) { erros.push({ linha: '', id: v.id, motivo: r.error }); return; }
+      ops = ops.concat(r.ops); k2++; ultima = base;
+      if (amostra.length < 8) amostra.push(v.maq.Nome + ' — ' + v.freqs.join('') + ' a partir de ' + base);
+    });
+  }
+  return { validos: validos, ops: ops, comPlano: k2, semFreq: semFreq, semModelo: semModelo, erros: erros, pulados: pulados, amostra: amostra, ultima: ultima };
+}
+
+function pmVinculoLer_(id, aba) {
+  var sh = SpreadsheetApp.openById(id).getSheetByName(aba);
+  if (!sh) throw new Error('não existe a aba "' + aba + '"');
+  var v = sh.getDataRange().getValues(), h = v[0].map(function(c) { return String(c).trim(); });
+  var iId = h.indexOf('ID_Maquina'), iM = -1;
+  h.forEach(function(c, j) { if (iM < 0 && c.indexOf('Modelo_Final') === 0) iM = j; });
+  if (iId < 0 || iM < 0) throw new Error('faltam as colunas ID_Maquina e Modelo_Final');
+  if (v.length - 1 > PM_VINC_MAX) throw new Error('mais de ' + PM_VINC_MAX + ' linhas');
+  return v.slice(1).map(function(l, i) { return { linha: i + 2, id: l[iId], modelo: l[iM] }; });
+}
+
+function pmImportarVinculo(sess, d) {
+  var id = pmSheetId_(d.planilha);
+  if (!id) return vErro_('Cole o link (ou o ID) da planilha do Google Sheets.');
+  var porDia = Number(d.porDia), inicio = pmTxt_(d.inicio), criar = d.criarPlanos === true;
+  if (criar) {
+    if (!PMMotor.dataValida(inicio) || inicio < pmHoje_()) return vErro_('Data inicial inválida ou no passado.');
+    if (PMMotor.diaSemana(inicio) === 0 || PMMotor.diaSemana(inicio) === 6) return vErro_('A data inicial precisa ser dia útil.');
+    if (!(porDia >= 1 && porDia <= 30 && Math.floor(porDia) === porDia)) return vErro_('Ativos por dia: 1 a 30.');
+  }
+  var linhas;
+  try { linhas = pmVinculoLer_(id, pmTxt_(d.aba) || 'Vinculo'); }
+  catch (e) { return vErro_('Não consegui ler a planilha: ' + String(e && e.message ? e.message : e) + '.'); }
+  var opts = { inicio: inicio, porDia: porDia, criarPlanos: criar, modo: d.modo === 'completa' ? 'completa' : 'menor' };
+  function resumo(r) {
+    return { vincular: r.validos.length, comPlano: r.comPlano, planos: r.ops.filter(function(o) { return o.tipo === 'novo'; }).length,
+             semFreq: r.semFreq, semModelo: r.semModelo, erros: r.erros.slice(0, 60), pulados: r.pulados.slice(0, 60), amostra: r.amostra, ultima: r.ultima };
+  }
+  if (d.real !== true) {
+    var p = pmVinculoCalc_(linhas, sheetToObjects(getSheet('maquinas')), sheetToObjects(getSheet('planosPM')), sheetToObjects(getSheet('modelosItens')), opts, agoraTxt_());
+    return { ok: true, previa: true, resumo: resumo(p) };
+  }
+  var res = comLock(function() {
+    var shP = getSheet('planosPM'), cP = cabecalho_(shP, SCHEMAS.PlanosPM);
+    if (cP.falta.length) return erroMigracao_(cP.falta, 'PlanosPM');
+    var shM = getSheet('maquinas'), dm = shM.getDataRange().getValues(), iI = dm[0].indexOf('ID_Maquina'), iMp = dm[0].indexOf('ModeloPadrao');
+    if (iI < 0 || iMp < 0) return vErro_('A aba Maquinas precisa das colunas ID_Maquina e ModeloPadrao.');
+    var dadosP = shP.getDataRange().getValues();
+    var r = pmVinculoCalc_(linhas, sheetToObjects(shM), pmLinhas_(dadosP), sheetToObjects(getSheet('modelosItens')), opts, agoraTxt_());
+    var rs = resumo(r);
+    if (!d.esperado || rs.vincular !== d.esperado.vincular || rs.planos !== d.esperado.planos) return vErro_('Os dados mudaram desde a prévia. Nada foi gravado.');
+    if (!r.validos.length) return vErro_('Nada para vincular.');
+    pmAplicarOpsPlanos_(shP, cP.h, dadosP, r.ops);
+    var porId = {}; r.validos.forEach(function(v) { porId[v.id] = v.modelo; });
+    var col = dm.slice(1).map(function(l) { var k = String(l[iI]).trim(); return [own_(porId, k) ? porId[k] : l[iMp]]; });
+    if (col.length) shM.getRange(2, iMp + 1, col.length, 1).setValues(col);
+    return { ok: true, previa: false, resumo: rs };
+  });
+  logGravacao(sess ? sess.nome : '', 'pmImportarVinculo', 'maquinas', '', res.ok ? 'sucesso' : 'falha', res.error || (res.resumo.vincular + ' ativos, ' + res.resumo.planos + ' planos'));
+  return res;
+}
+
+// ── Capacidade × carga ──
+function pmCapacidade_() { var n = Number(pmCfgGet_('PM_CAPACIDADE_DIA')); return (n >= 1 && n <= 50) ? Math.floor(n) : PM_CAP_PADRAO; }
+function pmCapacidadeSalvar(sess, d) {
+  var n = Number(d.porDia);
+  if (!(n >= 1 && n <= 50 && Math.floor(n) === n)) return vErro_('Capacidade: 1 a 50 O.S. por dia.');
+  var res = comLock(function() { pmCfgSet_('PM_CAPACIDADE_DIA', String(n), 'O.S. preventivas que a equipe executa por dia útil'); return { ok: true, porDia: n }; });
+  logGravacao(sess ? sess.nome : '', 'pmCapacidadeSalvar', 'configuracoes', '', res.ok ? 'sucesso' : 'falha', res.error || String(n));
+  return res;
+}
+function pmSegunda_(s) { var w = PMMotor.diaSemana(s); return pmSomaDias_(s, w === 0 ? -6 : 1 - w); }
+// Puro. Uma O.S. por ativo/data (o motor junta as frequências).
+function pmCargaCalc_(planosRows, hoje, porDia) {
+  var planos = [];
+  planosRows.forEach(function(r) {
+    if (!ativoSim_(r.Ativo)) return;
+    var p = { id: String(r.ID_Plano).trim(), maquina: String(r.ID_Maquina).trim(), freq: String(r.Freq).trim().toUpperCase(),
+              primeira: String(r.Primeira).trim(), ciclo: r.Ciclo_Dias, tol: r.Tol_Dias, ativo: true };
+    if (!PMMotor.validar(p)) planos.push(p);
+  });
+  var ini = pmSegunda_(hoje), semanas = [], pos = {};
+  for (var i = 0; i < PM_CARGA_SEMANAS; i++) { var s = pmSomaDias_(ini, 7 * i); pos[s] = i; semanas.push({ semana: s, os: 0, capacidade: porDia * 5 }); }
+  PMMotor.gerar(planos, pmSomaDias_(ini, 7 * PM_CARGA_SEMANAS - 1)).forEach(function(o) {
+    if (o.venc < hoje) return;
+    var s = pmSegunda_(o.venc); if (own_(pos, s)) semanas[pos[s]].os++;
+  });
+  return semanas;
+}
+
+// ── Indicadores ──
+// Puro. Uma ocorrência = uma PM_Chave. "No prazo" = feita até Tol_Ate.
+function pmIndicadoresCalc_(planejadas, execs, maquinas, hoje) {
+  var occ = {};
+  function o(ch) { return own_(occ, ch) ? occ[ch] : (occ[ch] = { maq: ch.split('|')[0], venc: ch.split('|')[1] || '', tol: '', feita: '', nok: 0, corr: 0, concluida: false }); }
+  planejadas.forEach(function(r) { var ch = String(r.PM_Chave || '').trim(); if (ch) { var x = o(ch); if (ehConcluida_(r.Status)) x.concluida = true; } });
+  execs.forEach(function(e) {
+    var ch = String(e.Chave || '').trim(); if (!ch) return;
+    var x = o(ch);
+    if (e.Tol_Ate) x.tol = String(e.Tol_Ate);
+    if (String(e.Feita_Em || '').trim()) x.feita = String(e.Feita_Em).trim();
+    if (e.Resultado === 'CORRETIVA' || e.Resultado === 'PARAR') x.nok++;
+    if (String(e.OS_Corretiva || '').trim()) x.corr++;
+  });
+  var meses = {}, ativos = {};
+  var nomes = {}; maquinas.forEach(function(m) { nomes[String(m.ID_Maquina).trim()] = m.Nome; });
+  Object.keys(occ).forEach(function(ch) {
+    var x = occ[ch], mes = x.venc.slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(mes)) return;
+    var sit = x.feita ? (x.tol && x.feita > x.tol ? 'atrasada' : 'prazo') : x.concluida ? 'prazo' : x.venc < hoje ? 'vencida' : 'aberta';
+    var m = own_(meses, mes) ? meses[mes] : (meses[mes] = { mes: mes, total: 0, prazo: 0, atrasada: 0, vencida: 0, aberta: 0, nok: 0 });
+    m.total++; m[sit]++; m.nok += x.nok;
+    var a = own_(ativos, x.maq) ? ativos[x.maq] : (ativos[x.maq] = { id: x.maq, nome: nomes[x.maq] || x.maq, feitas: 0, vencidas: 0, nok: 0, corretivas: 0, ultima: '' });
+    if (x.feita) { a.feitas++; if (x.feita > a.ultima) a.ultima = x.feita; }
+    if (sit === 'vencida') a.vencidas++;
+    a.nok += x.nok; a.corretivas += x.corr;
+  });
+  return { meses: Object.keys(meses).sort().slice(-12).map(function(k) { return meses[k]; }),
+           ativos: Object.keys(ativos).map(function(k) { return ativos[k]; }).sort(function(a, b) { return (b.vencidas - a.vencidas) || (b.nok - a.nok) || String(a.nome).localeCompare(String(b.nome)); }) };
+}
+
+function pmGestaoDados_() {
+  var porDia = pmCapacidade_(), hoje = pmHoje_(), ind = pmIndicadoresCalc_(Repo.listar('planejadas'), Repo.listar('execItens'), Repo.listar('maquinas'), hoje);
+  return { ok: true, porDia: porDia, carga: pmCargaCalc_(Repo.listar('planosPM'), hoje, porDia), meses: ind.meses, ativos: ind.ativos };
 }
 
 // ═════════════════════════════════════════════════════════════════

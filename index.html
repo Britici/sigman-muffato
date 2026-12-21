@@ -325,11 +325,16 @@
     </div>
     </div>
 
+   <!-- ORDEM DE MANUTENÇÃO PREVENTIVA (checklist do plano, página inteira; aberta por pmcAbrir_) -->
+   <div class="pg" id="pg-pm-checklist"><div id="pmc-pagina"></div></div>
+
    <!-- PLANOS PM (v22) -->
    <div class="pg" id="pg-planos-pm">
     <div class="ph">
-     <div class="pt"><small>PCM</small>Planos PM</div>
+     <div class="pt"><small>PCM</small>Manutenção Preventiva</div>
      <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn btn-sm btn-gh" onclick="pmgAbrir_()">📊 Carga e indicadores</button>
+      <button class="btn btn-sm btn-gh" onclick="pmgVinculoAbrir_()">🔗 Vincular ativos</button>
       <button class="btn btn-sm btn-gh" onclick="pmPlanosAbrir_(true)">🔄 Atualizar</button>
      </div>
     </div>
@@ -527,43 +532,6 @@
       <div class="stats" id="salas-grid"></div>
     </div>
     
-   <!-- PÁGINA: PREVENTIVA (template - admin only) -->
-   <div class="pg" id="pg-preventiva">
-    <div class="ph">
-     <div class="pt"><small>PCM · Manutenção</small>Ordem de Manutenção Preventiva</div>
-     <button class="btn btn-sm btn-gh" onclick="imprimirPreventiva()">🖨️ Imprimir Ordem de Manutenção Preventiva</button>
-     <button class="btn btn-sm btn-gh" onclick="imprimirInspecaoEquipamento()">🖨️ Imprimir Ordem de Inspeção de Equipamento</button>
-    </div>
-    <div class="card">
-     <div class="card-t">Dados da Preventiva</div>
-     <div class="fg-row">
-      <div class="fg"><label>Sala / Local</label>
-       <select id="prev-sala" onchange="filtrarPrevMaq()"><option value="">Todas as Salas</option></select>
-      </div>
-      <div class="fg"><label>Máquina / Ativo</label>
-       <select id="prev-maq" onchange="selecionarPrevMaquina()"><option value="">Selecione...</option></select>
-      </div>
-      <div class="fg"><label>Modelo de Manutenção</label>
-       <select id="prev-modelo" onchange="carregarTarefasPreventiva()"><option value="">Selecione...</option></select>
-      </div>
-      <div class="fg"><label>Data Execução</label>
-        <input type="text" id="prev-dt_disp" class="date-mask" placeholder="dd/mm/aaaa" inputmode="numeric" maxlength="10" oninput="dateMaskInput(this)">
-        <input type="date" id="prev-dt" onchange="sv('prev-dt',this.value)" style="display:none">
-      </div>
-      <div class="fg"><label>Manutentor</label><select id="prev-mn" class="mn-select"><option value="">Selecione...</option></select></div>
-     </div>
-     <div class="fg-row fg-3">
-      <div class="fg"><label>Hora Início</label><input type="time" id="prev-hi"></div>
-      <div class="fg"><label>Hora Fim</label><input type="time" id="prev-hf"></div>
-     </div>
-     <input type="hidden" id="prev-periodo" value="Mensal">
-    </div>
-    <div id="prev-body"></div>
-    <div class="fa">
-     <button class="btn btn-p" onclick="salvarPreventiva()" style="display:none">💾 Salvar Preventiva</button>
-    </div>
-   </div>
-
 <!-- PÁGINA: ANÁLISE DE CAUSA RAIZ (admin) -->
 <div class="pg" id="pg-analise-causa-raiz">
  <div class="ph">
@@ -820,22 +788,24 @@
      </div>
   </div></div>
   
-  <script src="js/core.js?v=202611250800"></script>
+  <script src="js/core.js?v=202612141500"></script>
   <script src="js/helpers.js?v=202610151700"></script>
   <script src="js/modais-helpers.js?v=202608261950"></script>
   <script src="js/utils-offline.js?v=202610171700"></script>
   <script src="js/dashboard.js?v=202611211000"></script>
-  <script src="js/os-planejadas.js?v=202610231800"></script>
+  <script src="js/os-planejadas.js?v=202612131200"></script>
   <script src="js/os-executadas.js?v=202608261950"></script>
   <script src="js/abertura-os.js?v=202610231800"></script>
   <script src="js/inspecao.js?v=202611211000"></script>
   <script src="js/ativos.js?v=202608261950"></script>
   <script src="js/usuarios.js?v=202608261950"></script>
-  <script src="js/preventiva.js?v=202608261950"></script>
-  <script src="js/planos-pm.js?v=202611250800"></script>
+  <script src="js/planos-pm.js?v=202612141500"></script>
+  <script src="js/pm-admin.js?v=202612141500"></script>
+  <script src="js/pm-gestao.js?v=202612141500"></script>
+<script src="js/pm-checklist.js?v=202612131200"></script>
   <script src="js/racr.js?v=202608261950"></script>
   <script src="js/modulo-compras-solicitacao.js?v=202610171000"></script>
-  <script src="js/modulo-compras-acompanhamento.js?v=202610171000"></script>
+  <script src="js/modulo-compras-acompanhamento.js?v=202612131200"></script>
   <script src="js/manuais-senhas.js?v=202608261950"></script>
   
 <script>
@@ -1061,14 +1031,13 @@ const NAV = [
   { id:'abertura',       ic:'🔧', lbl:'Abertura de O.S.'      },
   { id:'inspecao',       ic:'🔍', lbl:'Inspeção Diária'     },
   { id:'pcm', ic:'📋', lbl:'PCM', sub:[
-      { id:'compras-solicitacao',    ic:'🛒', lbl:'Solicitação de Compras'},
-      { id:'compras-acompanhamento', ic:'📦', lbl:'Acompanhamento de Compras'},
+      { id:'planos-pm',              ic:'🗂️', lbl:'Manutenção Preventiva'},
       { id:'planejamento',           ic:'📋', lbl:'Planejamento de O.S.' },
       { id:'analise-causa-raiz',     ic:'📊', lbl:'Análise Causa Raiz'},
-      { id:'preventiva',             ic:'🔩', lbl:'Manutenção Preventiva'},      
+      { id:'compras-acompanhamento', ic:'📦', lbl:'Acompanhamento de Compras'},
+      { id:'compras-solicitacao',    ic:'🛒', lbl:'Solicitação de Compras'},
     ]
   },
-  { id:'planos-pm',      ic:'🗂️', lbl:'Planos PM'            },
   { id:'solicitacao',    ic:'📣', lbl:'Solicitação de O.S.', dot:true },
   { id:'ativos',         ic:'🏭', lbl:'Ativos'                },
   { id:'usuarios',       ic:'👥', lbl:'Usuários'              },
@@ -1083,8 +1052,7 @@ const LBLS = {
   'analise-causa-raiz':'PCM — Análise de Causa Raiz',
   solicitacao:'Solicitação de O.S.', inspecao:'Inspeção Diária',
   ativos:'Ativos', usuarios:'Usuários', 'manuais-senhas':'Manuais e Senhas',
-  preventiva:'PCM — Manutenção Preventiva',
-  'planos-pm':'PCM — Planos PM',
+  'planos-pm':'PCM — Manutenção Preventiva',
   'compras-solicitacao':'PCM — Solicitação de Compras',
   'compras-acompanhamento':'PCM — Acompanhamento de Compras'
 };
@@ -1094,7 +1062,7 @@ let _pcmOpen = true; // PCM submenu aberto por padrão
 function buildNav() {
   const nav = document.getElementById('sb-nav');
   nav.innerHTML = '';
-  NAV.filter(n => podeMenu_(n.id)).forEach(n => {
+  NAV.filter(n => n.sub ? n.sub.some(s => podeSub_(s.id) && (!s.admin || CU.tipo==='administracao')) : podeMenu_(n.id)).forEach(n => {
     if (n.sub) {
       // Submenu group
       const grp = document.createElement('div');
@@ -1105,7 +1073,7 @@ function buildNav() {
         <span class="nv-grp-chev">▶</span>
       </div>
       <div class="nv-sub-items">
-        ${n.sub.filter(s => !s.admin || CU.tipo==='administracao').map(s=>`
+        ${n.sub.filter(s => podeSub_(s.id) && (!s.admin || CU.tipo==='administracao')).map(s=>`
           <div class="nv-sub-item" data-page="${s.id}" onclick="showPage('${s.id}');closeSB()">
             <span>${s.ic}</span><span>${s.lbl}</span>
           </div>`).join('')}
@@ -1153,7 +1121,7 @@ function updateNavDots() {
 }
 
 function showPage(pid) {
-  localStorage.setItem('sigman_lastpage', pid);
+  if (pid !== 'pm-checklist') localStorage.setItem('sigman_lastpage', pid); // checklist é tela transitória: nunca restaurar ao recarregar
   document.querySelectorAll('.pg').forEach(p => p.classList.remove('on'));
   document.querySelectorAll('.nv-item').forEach(n => n.classList.remove('act'));
   document.querySelectorAll('.nv-sub-item').forEach(n => n.classList.remove('act'));
@@ -1173,7 +1141,6 @@ function showPage(pid) {
   if (pid === 'ativos')      { renderAtivos();  apiLoadAll(true).then(renderAtivos).catch(()=>showToast('Erro ao sincronizar Ativos.','er')); }
   if (pid === 'usuarios')      renderUsuarios();
   if (pid === 'inspecao')      inspAbrirPagina_();
-  if (pid === 'preventiva')    initPreventiva();
   if (pid === 'planos-pm')     pmPlanosAbrir_(true);
   if (pid === 'analise-causa-raiz') { renderRACR(); apiLoadRacs().then(renderRACR).catch(()=>{}); }
   if (pid === 'manuais-senhas') { initManuaisSenhas(); apiLoadManuaisSenhas().then(renderMSLista).catch(()=>{}); }
@@ -1537,7 +1504,7 @@ function irParaCard(pageId) {
     }
   }
   if (subEntry && subEntry.admin && CU.tipo !== 'administracao') return;
-  if (!podeMenu_(requiredId)) return; // sem permissão, clique não faz nada
+  if (subEntry ? !podeSub_(subEntry.id) : !podeMenu_(requiredId)) return; // sem permissão, clique não faz nada
   showPage(pageId);
 }
 
