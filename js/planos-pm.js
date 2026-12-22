@@ -15,7 +15,7 @@ const PM_STATUS_CLS = { 'Rascunho': 'b-pen', 'Em revisao': 'b-pre', 'Aprovado': 
 const PM_CHK = 'appearance:auto;-webkit-appearance:checkbox;width:18px;height:18px;padding:0;';
 const PM_INP = 'background:var(--inp);color:var(--txt);border:1px solid var(--bord);border-radius:var(--rs);padding:8px;font-size:15px;';
 const PM = { dados: null, idx: null, aba: 'maquinas', filtro: { sala: '', busca: '', sit: '' },
-             busy: false, copia: null, modelo: null, mostrarInativos: false, filtroStatus: '' };
+             busy: false, copia: null, modelo: null, mostrarInativos: false, filtroStatus: '', selecionar: false };
 
 // ═══ PM-FRONT-PURO:INICIO ═══ (sem DOM: testado em Node)
 function pmNorm_(s) { return String(s == null ? '' : s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim(); }
@@ -148,7 +148,8 @@ async function pmRecarregar_() {
 
 function pmModal_(id, titulo, html, largura) {
   let el = document.getElementById(id);
-  if (!el) { el = document.createElement('div'); el.className = 'mb'; el.id = id; document.body.appendChild(el); }
+  if (!el) { el = document.createElement('div'); el.className = 'mb'; el.id = id; }
+  document.body.appendChild(el); // sempre por último no DOM = na frente (todos os .mb têm o mesmo z-index)
   el.innerHTML = `<div class="modal" style="max-width:${largura || 560}px">
     <div class="mhd"><div class="mtit">${titulo}</div><button class="mcl" onclick="pmFechar_('${id}')">×</button></div>${html}</div>`;
   el.classList.add('on');
@@ -157,6 +158,9 @@ function pmFechar_(id) { const el = document.getElementById(id); if (el) { el.cl
 
 function pmMaq_(id) { return (db.maquinas || []).find(m => m.id === id) || null; }
 function pmFmtData_(s) { return /^\d{4}-\d{2}-\d{2}$/.test(String(s)) ? String(s).slice(8, 10) + '/' + String(s).slice(5, 7) + '/' + String(s).slice(0, 4) : ''; }
+
+// Versão que o Apps Script PRECISA ter. Se o servidor publicado for mais antigo, as telas novas dão "Ação inválida".
+const PM_BUILD_ESPERADO = 'v27.2';
 
 // ── Página ──────────────────────────────────────────────────────────────────
 async function pmPlanosAbrir_(forcar) {
@@ -178,7 +182,8 @@ function pmRender_() {
   const comPlano = maqs.filter(m => idx.porMaq[m.id]).length;
   const aguardando = idx.modelos.reduce((s, m) => s + m.rev, 0), rascunhos = idx.modelos.reduce((s, m) => s + m.rasc, 0);
   const aba = (id, lbl) => `<button class="btn btn-sm ${PM.aba === id ? 'btn-p' : 'btn-gh'}" onclick="pmAba_('${id}')">${lbl}</button>`;
-  corpo.innerHTML = `
+  const aviso = (PM.dados && PM.dados.build === PM_BUILD_ESPERADO) ? '' : `<div class="card" style="margin-bottom:14px;border:2px solid var(--red)"><b style="color:var(--red)">⚠ Servidor desatualizado</b><div style="font-size:14px;margin-top:4px">O Apps Script publicado é a versão <b>${_esc((PM.dados && PM.dados.build) || 'anterior à v27')}</b> e esta tela espera a <b>${PM_BUILD_ESPERADO}</b>. Cole o Code.gs novo e publique: Implantar → Gerenciar implantações → lápis → Versão: <b>Nova versão</b> → Implantar. Até lá, renomear, vincular e indicadores não funcionam.</div></div>`;
+  corpo.innerHTML = aviso + `
     <div class="card" style="margin-bottom:14px">
       <div style="display:flex;gap:18px;flex-wrap:wrap;font-size:15px">
         <div><strong>${comPlano}</strong> de ${maqs.length} ativos com plano${nOc ? ` <span style="color:var(--txt3);font-size:13px">(${nOc} oculto(s))</span>` : ''}</div>
@@ -487,14 +492,14 @@ function pmNovoModelo_() {
   if (nome.length > 60) { pmToast_('Nome acima de 60 caracteres.', 'war'); return; }
   const k = pmNorm_(nome);
   PM.modelo = { key: k, nome: PM.idx.mod[k] ? PM.idx.mod[k].nome : nome, sel: new Set() };
-  PM.filtroStatus = ''; PM.mostrarInativos = false;
+  PM.filtroStatus = ''; PM.mostrarInativos = false; PM.selecionar = false;
   pmModeloModal_();
 }
 
 function pmAbrirModelo_(key) {
   const m = PM.idx.mod[key]; if (!m) return;
   PM.modelo = { key, nome: m.nome, sel: new Set() };
-  PM.filtroStatus = ''; PM.mostrarInativos = false;
+  PM.filtroStatus = (m.rasc + m.rev) ? 'pend' : ''; PM.mostrarInativos = false; PM.selecionar = false;
   pmModeloModal_();
 }
 
@@ -504,69 +509,95 @@ function pmModeloModal_() {
   const md = pmModeloAtual_();
   const outros = PM.idx.modelos.filter(x => x.key !== PM.modelo.key && x.ativos > 0);
   pmModal_('m-pm-modelo', 'Itens — ' + _esc(md.nome), `
-    <div id="pm-m-resumo" style="font-size:14px;color:var(--txt3);margin-bottom:10px"></div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
-      <select id="pm-m-fst" onchange="pmFiltroStatus_()" style="${PM_INP}">
-        <option value="">Todos os status</option><option value="Rascunho">Rascunho</option><option value="Em revisao">Em revisão</option><option value="Aprovado">Aprovado</option></select>
-      <label style="display:flex;gap:6px;align-items:center;font-size:14px"><input type="checkbox" id="pm-m-inat" onchange="pmFiltroStatus_()" style="width:16px;height:16px"> mostrar inativos</label>
-      <button class="btn btn-sm btn-gh" onclick="pmModeloSelTodos_(true)">Marcar visíveis</button>
-      <button class="btn btn-sm btn-gh" onclick="pmModeloSelTodos_(false)">Limpar</button>
-    </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-      <button class="btn btn-sm btn-gh" onclick="pmaImprimirModelo_()">🖨 Imprimir modelo</button>
-      <button class="btn btn-sm btn-gh" onclick="pmMudarStatus_('Em revisao')">➜ Enviar p/ revisão</button>
-      <button class="btn btn-sm btn-p" onclick="pmMudarStatus_('Aprovado')">✔ Aprovar</button>
-      <button class="btn btn-sm btn-gh" onclick="pmMudarStatus_('Rascunho')">↩ Devolver p/ rascunho</button>
-    </div>
-    <div id="pm-m-itens" style="max-height:340px;overflow-y:auto;border:1px solid var(--bord);border-radius:var(--rs);padding:4px 10px;margin-bottom:14px"></div>
-    <details style="margin-bottom:10px"><summary style="cursor:pointer;font-size:15px;font-weight:600">＋ Adicionar itens</summary>
-      <div class="fg-row" style="margin-top:10px">
-        <div class="fg"><label>Disciplina</label><select id="pm-a-disc"><option value="Mecanico">Mecânico</option><option value="Eletrico">Elétrico</option></select></div>
-        <div class="fg"><label>Frequência padrão</label><select id="pm-a-freq">${PM_FREQS.map(f => `<option value="${f}"${f === 'M' ? ' selected' : ''}>${PM_FREQ_NOME[f]} (${f})</option>`).join('')}</select></div>
+    <div id="pm-m-topo" style="margin-bottom:12px"></div>
+    <div id="pm-m-itens" style="max-height:380px;overflow-y:auto;border:1px solid var(--bord);border-radius:var(--rs);padding:4px 10px;margin-bottom:14px"></div>
+    <details style="margin-bottom:10px"><summary style="cursor:pointer;font-size:15px;font-weight:600">⚙ Mais opções</summary>
+      <div style="margin-top:10px">
+        <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+          <label style="display:flex;gap:6px;align-items:center;font-size:14px"><input type="checkbox" id="pm-m-inat" onchange="pmFiltroStatus_()" style="${PM_CHK}"> mostrar itens inativos</label>
+          <button class="btn btn-sm btn-gh" onclick="pmSelecionarToggle_()">☑ ${PM.selecionar ? 'Sair da seleção de itens' : 'Selecionar itens (revisão / devolver)'}</button>
+        </div>
+        <details style="margin-bottom:10px"><summary style="cursor:pointer;font-size:15px;font-weight:600">＋ Adicionar itens</summary>
+          <div class="fg-row" style="margin-top:10px">
+            <div class="fg"><label>Disciplina</label><select id="pm-a-disc"><option value="Mecanico">Mecânico</option><option value="Eletrico">Elétrico</option></select></div>
+            <div class="fg"><label>Frequência padrão</label><select id="pm-a-freq">${PM_FREQS.map(f => `<option value="${f}"${f === 'M' ? ' selected' : ''}>${PM_FREQ_NOME[f]} (${f})</option>`).join('')}</select></div>
+          </div>
+          <div class="fg"><label>Sistema / conjunto (opcional, vale para todas as linhas)</label>
+            <input type="text" id="pm-a-sis" list="pm-dl-sis" maxlength="60" placeholder="ex.: Circuito Pneumático"><datalist id="pm-dl-sis">${pmSistemas_(PM.dados.itens).map(x => `<option value="${_esc(x)}">`).join('')}</datalist></div>
+          <div class="fg"><label>Um item por linha (opcional: “T|texto” muda a frequência da linha)</label>
+            <textarea id="pm-a-txt" rows="5" placeholder="Verificar correias&#10;T|Lubrificar rolamentos"></textarea></div>
+          <button class="btn btn-sm btn-p" onclick="pmAdicionarItens_()">Adicionar como rascunho</button>
+        </details>
+        <details><summary style="cursor:pointer;font-size:15px;font-weight:600">⧉ Copiar itens de outro modelo</summary>
+          <div class="fg" style="margin-top:10px"><label>Modelo de origem</label><select id="pm-k-de"><option value="">Selecione…</option>${outros.map(x => `<option value="${_esc(x.nome)}">${_esc(x.nome)} (${x.ativos})</option>`).join('')}</select></div>
+          <div class="fg"><label>Frequências</label><div style="display:flex;gap:14px;flex-wrap:wrap">${PM_FREQS.map(f => `<label style="display:flex;gap:6px;align-items:center;font-size:15px"><input type="checkbox" class="pm-k-fq" value="${f}" checked style="${PM_CHK}"> ${PM_FREQ_NOME[f]}</label>`).join('')}</div></div>
+          <button class="btn btn-sm btn-p" onclick="pmCopiarItens_()">Copiar como rascunho</button>
+        </details>
       </div>
-      <div class="fg"><label>Sistema / conjunto (opcional, vale para todas as linhas)</label>
-        <input type="text" id="pm-a-sis" list="pm-dl-sis" maxlength="60" placeholder="ex.: Circuito Pneumático"><datalist id="pm-dl-sis">${pmSistemas_(PM.dados.itens).map(x => `<option value="${_esc(x)}">`).join('')}</datalist></div>
-      <div class="fg"><label>Um item por linha (opcional: “T|texto” muda a frequência da linha)</label>
-        <textarea id="pm-a-txt" rows="5" placeholder="Verificar correias&#10;T|Lubrificar rolamentos"></textarea></div>
-      <button class="btn btn-sm btn-p" onclick="pmAdicionarItens_()">Adicionar como rascunho</button>
     </details>
-    <details><summary style="cursor:pointer;font-size:15px;font-weight:600">⧉ Copiar itens de outro modelo</summary>
-      <div class="fg" style="margin-top:10px"><label>Modelo de origem</label><select id="pm-k-de"><option value="">Selecione…</option>${outros.map(x => `<option value="${_esc(x.nome)}">${_esc(x.nome)} (${x.ativos})</option>`).join('')}</select></div>
-      <div class="fg"><label>Frequências</label><div style="display:flex;gap:14px;flex-wrap:wrap">${PM_FREQS.map(f => `<label style="display:flex;gap:6px;align-items:center;font-size:15px"><input type="checkbox" class="pm-k-fq" value="${f}" checked style="${PM_CHK}"> ${PM_FREQ_NOME[f]}</label>`).join('')}</div></div>
-      <button class="btn btn-sm btn-p" onclick="pmCopiarItens_()">Copiar como rascunho</button>
-    </details>
-    ${pmaSuper_() ? `<div style="margin-top:14px;padding:10px;border:1px dashed var(--red);border-radius:var(--rs)">
-      <div style="font-size:13px;font-weight:700;margin-bottom:6px">🔒 Somente administrador (admin)</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
+    ${pmaSuper_() ? `<details style="margin-top:6px;padding:8px 10px;border:1px dashed var(--red);border-radius:var(--rs)">
+      <summary style="cursor:pointer;font-size:13px;font-weight:700">🔒 Ferramentas do administrador</summary>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
         <button class="btn btn-sm btn-gh" onclick="pmaPedir_('limpar_testes')">🧹 Limpar testes de execução</button>
         <button class="btn btn-sm btn-gh" onclick="pmaRenomear_()">✏ Renomear modelo</button>
         <button class="btn btn-sm btn-gh" onclick="pmaPedir_('apagar_modelo', PM.modelo.nome)">🗑 Apagar itens deste modelo</button>
-        <button class="btn btn-sm btn-gh" onclick="pmaLiberacaoAbrir_()">🚀 Liberação das preventivas</button></div></div>` : ''}`, 820);
-  document.getElementById('pm-m-fst').value = PM.filtroStatus;
+        <button class="btn btn-sm btn-gh" onclick="pmaLiberacaoAbrir_()">🚀 Liberação das preventivas</button></div></details>` : ''}`, 820);
   document.getElementById('pm-m-inat').checked = PM.mostrarInativos;
   pmModeloLista_();
 }
 
-function pmFiltroStatus_() { PM.filtroStatus = document.getElementById('pm-m-fst').value; PM.mostrarInativos = document.getElementById('pm-m-inat').checked; pmModeloLista_(); }
+// Visão simples: o que falta aprovar + botão único "Aprovar todos". O resto fica em "Mais opções".
+function pmFiltroStatus_() { const c = document.getElementById('pm-m-inat'); PM.mostrarInativos = !!(c && c.checked); pmModeloLista_(); }
+function pmModeloAba_(v) { PM.filtroStatus = v; pmModeloLista_(); }
+function pmSelecionarToggle_() {
+  PM.selecionar = !PM.selecionar;
+  if (!PM.selecionar) PM.modelo.sel.clear();
+  pmModeloModal_(); // refaz o texto do botão
+  pmToast_(PM.selecionar ? 'Marque os itens e use os botões acima da lista.' : 'Seleção desligada.', 'inf', 3500);
+}
 
 function pmModeloVisiveis_() {
-  return pmModeloAtual_().itens.filter(it => (PM.mostrarInativos || pmAtivo_(it.Ativo)) && (!PM.filtroStatus || pmStatus_(it.Status) === PM.filtroStatus));
+  const F = PM.filtroStatus;
+  return pmModeloAtual_().itens.filter(it => (PM.mostrarInativos || pmAtivo_(it.Ativo)) &&
+    (!F || (F === 'pend' ? pmStatus_(it.Status) !== 'Aprovado' : pmStatus_(it.Status) === F)));
+}
+
+function pmModeloTopo_() {
+  const el = document.getElementById('pm-m-topo'); if (!el) return;
+  const md = pmModeloAtual_(), pend = md.rasc + md.rev, F = PM.filtroStatus;
+  const aba = (v, rot) => `<button class="btn btn-sm btn-gh" style="${F === v ? 'border-color:var(--red);font-weight:700' : ''}" onclick="pmModeloAba_('${v}')">${rot}</button>`;
+  const estado = !md.ativos
+    ? '<div style="padding:12px;border:1px solid var(--bord);border-radius:var(--rs);font-size:15px">Este modelo ainda não tem itens. Abra “⚙ Mais opções” para adicionar ou copiar de outro modelo.</div>'
+    : pend
+      ? `<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px;border:1px solid var(--org);border-radius:var(--rs)">
+           <div style="flex:1;min-width:200px;font-size:16px"><b>${pend}</b> item(ns) aguardando aprovação<div style="font-size:13px;color:var(--txt3)">${md.aprov} já aprovado(s)</div></div>
+           <button class="btn btn-p" onclick="pmAprovarTodos_()">✔ Aprovar todos (${pend})</button></div>`
+      : `<div style="padding:12px;border:1px solid var(--bord);border-radius:var(--rs);font-size:16px">✅ Todos os <b>${md.aprov}</b> itens estão aprovados e já valem nos checklists.</div>`;
+  const sel = PM.selecionar ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;padding:8px;border:1px dashed var(--bord);border-radius:var(--rs)">
+      <button class="btn btn-sm btn-gh" onclick="pmModeloSelTodos_(true)">Marcar visíveis</button>
+      <button class="btn btn-sm btn-gh" onclick="pmModeloSelTodos_(false)">Limpar</button>
+      <button class="btn btn-sm btn-gh" onclick="pmMudarStatus_('Em revisao')">➜ Enviar p/ revisão</button>
+      <button class="btn btn-sm btn-gh" onclick="pmMudarStatus_('Aprovado')">✔ Aprovar marcados</button>
+      <button class="btn btn-sm btn-gh" onclick="pmMudarStatus_('Rascunho')">↩ Devolver p/ rascunho</button></div>` : '';
+  el.innerHTML = estado + `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;align-items:center">
+      ${aba('pend', 'Para aprovar (' + pend + ')')}${aba('Aprovado', 'Aprovados (' + md.aprov + ')')}${aba('', 'Todos')}
+      <span style="flex:1"></span><button class="btn btn-sm btn-gh" onclick="pmaImprimirModelo_()">🖨 Imprimir para conferir</button></div>` + sel;
 }
 
 function pmModeloLista_() {
+  pmModeloTopo_();
   const el = document.getElementById('pm-m-itens'); if (!el) return;
-  const md = pmModeloAtual_(), vis = pmModeloVisiveis_(), sel = PM.modelo.sel;
-  document.getElementById('pm-m-resumo').textContent = `${md.ativos} item(ns) ativo(s): ${md.rasc} rascunho · ${md.rev} em revisão · ${md.aprov} aprovado(s)` + (md.inativos ? ` · ${md.inativos} inativo(s)` : '');
-  if (!vis.length) { el.innerHTML = '<div style="padding:12px;color:var(--txt3)">Nenhum item. Use “Adicionar itens” ou “Copiar itens”.</div>'; return; }
+  const vis = pmModeloVisiveis_(), sel = PM.modelo.sel;
+  if (!vis.length) { el.innerHTML = `<div style="padding:14px;color:var(--txt3)">${PM.filtroStatus === 'pend' ? 'Nada para aprovar. 🎉' : 'Nenhum item aqui.'}</div>`; return; }
   const ord = (a, b) => (Number(a.Ordem) || 1e9) - (Number(b.Ordem) || 1e9) || String(a.ID_Item).localeCompare(String(b.ID_Item));
   const linhaItem = (it) => {
     const st = pmStatus_(it.Status), ina = !pmAtivo_(it.Ativo);
-    return `<div style="display:flex;gap:10px;align-items:flex-start;padding:7px 0;border-bottom:1px solid var(--bord);${ina ? 'opacity:.5' : ''}">
-      <input type="checkbox" data-id="${_esc(it.ID_Item)}" ${sel.has(String(it.ID_Item)) ? 'checked' : ''} onchange="pmItemToggle_(this)" style="width:18px;height:18px;margin-top:3px">
+    return `<div style="display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--bord);${ina ? 'opacity:.5' : ''}">
+      ${PM.selecionar ? `<input type="checkbox" data-id="${_esc(it.ID_Item)}" ${sel.has(String(it.ID_Item)) ? 'checked' : ''} onchange="pmItemToggle_(this)" style="width:18px;height:18px;margin-top:3px">` : ''}
       <div style="flex:1;font-size:15px">${_esc(it.Descricao)}${ina ? ' <span class="badge b-pen">inativo</span>' : ''}</div>
-      <span class="badge b-pre" title="${PM_FREQ_NOME[it.Freq] || ''} · origem: ${_esc(it.Freq_Origem || 'Manual')}">${_esc(it.Freq)}</span>
-      <span class="badge ${PM_STATUS_CLS[st]}">${PM_STATUS_LBL[st]}</span>
-      <button class="btn btn-sm btn-gh" data-id="${_esc(it.ID_Item)}" onclick="pmEditarItem_(this.dataset.id)">✎</button></div>`;
+      <span style="font-size:12px;color:var(--txt3);white-space:nowrap;margin-top:3px" title="origem: ${_esc(it.Freq_Origem || 'Manual')}">${PM_FREQ_NOME[it.Freq] || _esc(it.Freq)}</span>
+      ${st === 'Aprovado' ? '<span title="Aprovado" style="color:#2ecc71;margin-top:1px">✓</span>' : `<span class="badge ${PM_STATUS_CLS[st]}" title="${PM_STATUS_LBL[st]}">Aguardando</span>`}
+      <button class="btn btn-sm btn-gh" data-id="${_esc(it.ID_Item)}" title="Editar item" onclick="pmEditarItem_(this.dataset.id)">✎</button></div>`;
   };
   const grupo = (disc, rot) => {
     const L = vis.filter(it => String(it.Disciplina).trim() === disc).sort(ord);
@@ -575,6 +606,26 @@ function pmModeloLista_() {
       pmAgrupar_(L).map(g => `<div style="font-size:14px;font-weight:600;color:var(--txt2);padding:8px 0 2px">${g.sistema ? _esc(g.sistema) : '<span style="font-weight:400;font-style:italic">Sem sistema</span>'}</div>` + g.itens.map(linhaItem).join('')).join('');
   };
   el.innerHTML = grupo('Mecanico', 'Mecânico') + grupo('Eletrico', 'Elétrico');
+}
+
+// Um clique: tudo que está em rascunho/revisão vira Aprovado (passa por "Em revisão", que o servidor exige).
+async function pmAprovarTodos_() {
+  const md = pmModeloAtual_(), ativos = md.itens.filter(it => pmAtivo_(it.Ativo));
+  const rasc = ativos.filter(it => pmStatus_(it.Status) === 'Rascunho'), rev = ativos.filter(it => pmStatus_(it.Status) === 'Em revisao');
+  const total = rasc.length + rev.length;
+  if (!total) { pmToast_('Nada para aprovar.', 'inf'); return; }
+  const semFreq = ativos.filter(it => pmStatus_(it.Status) !== 'Aprovado' && PM_FREQS.indexOf(String(it.Freq).trim()) < 0);
+  if (semFreq.length) { pmToast_(semFreq.length + ' item(ns) sem frequência válida, ex.: “' + String(semFreq[0].Descricao).slice(0, 60) + '”. Edite (✎) antes de aprovar.', 'war', 9000); return; }
+  if (!confirm('Aprovar ' + total + ' item(ns) de “' + md.nome + '”?\nEles passam a valer nos checklists das O.S. de preventiva.')) return;
+  if (rasc.length) {
+    const r1 = await pmChamar_({ action: 'pmAprovarItens', ids: rasc.map(it => String(it.ID_Item)), para: 'Em revisao' });
+    if (!r1 || !r1.ok) return;
+  }
+  const r2 = await pmChamar_({ action: 'pmAprovarItens', ids: rasc.concat(rev).map(it => String(it.ID_Item)), para: 'Aprovado' });
+  if (await pmRecarregar_()) { pmModeloLista_(); pmRender_(); }
+  if (!r2 || !r2.ok) { pmToast_('Não consegui concluir a aprovação. Nada foi perdido: tente de novo.', 'er', 8000); return; }
+  pmToast_(r2.alterados + ' item(ns) aprovado(s).', 'ok', 5000);
+  PM.filtroStatus = ''; pmModeloLista_(); // nada mais para aprovar: mostra todos
 }
 
 function pmItemToggle_(cb) { if (cb.checked) PM.modelo.sel.add(cb.dataset.id); else PM.modelo.sel.delete(cb.dataset.id); }

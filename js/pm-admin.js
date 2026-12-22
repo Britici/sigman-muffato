@@ -111,7 +111,7 @@ async function pmaPedir_(acao, modelo, novo) {
   if (!r) return;
   if (!r.ok) { if (r.estado) pmaLiberacaoHtml_(r.estado); return; }
   var T = PMA_TEXTO[acao];
-  PM.adm = { acao: acao, modelo: modelo || '', novo: r.novo || '', token: r.token, frase: r.frase };
+  PM.adm = { acao: acao, modelo: modelo || '', novo: r.novo || '', confirma: r.confirma, frase: r.frase };
   pmModal_('m-pma-conf', '⚠ ' + T.titulo, '<div style="font-size:15px;line-height:1.5;margin-bottom:12px">' + T.explica(r.contagem || {}, modelo) + '</div>' +
     '<div class="fg"><label>Para confirmar, digite exatamente: <b>' + pmaEsc_(r.frase) + '</b></label><input type="text" id="pma-frase" autocomplete="off" oninput="pmaFraseOk_()"></div>' +
     '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button class="btn btn-p" onclick="pmFechar_(\'m-pma-conf\')">Cancelar</button>' +
@@ -122,8 +122,9 @@ async function pmaPedir_(acao, modelo, novo) {
 function pmaFraseOk_() { var e = document.getElementById('pma-frase'), b = document.getElementById('pma-ok'); if (e && b) b.disabled = e.value.trim() !== PM.adm.frase; }
 async function pmaConfirmar_() {
   var a = PM.adm; if (!a) return;
-  var e = document.getElementById('pma-frase'); if (!e || e.value.trim() !== a.frase) return;
-  var r = await pmChamar_({ action: 'pmAdminExecutar', acao: a.acao, modelo: a.modelo, token: a.token, frase: e.value.trim() });
+  var e = document.getElementById('pma-frase'); if (!e) return;
+  if (e.value.trim() !== a.frase) { pmToast_('Digite exatamente: ' + a.frase, 'war', 5000); return; }
+  var r = await pmChamar_({ action: 'pmAdminExecutar', acao: a.acao, modelo: a.modelo, confirma: a.confirma, frase: e.value.trim() });
   if (!r || !r.ok) { if (r && r.estado) pmaLiberacaoHtml_(r.estado); return; }
   pmFechar_('m-pma-conf'); PM.adm = null;
   pmToast_(a.acao === 'liberar' ? 'Geração automática LIBERADA.' : a.acao === 'pausar' ? 'Geração automática pausada.' : 'Feito.', 'ok', 6000);

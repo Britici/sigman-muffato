@@ -1,6 +1,6 @@
 /* SIGMAN — Gestão das preventivas: vincular ativos (com planos), capacidade × carga e indicadores.
    Depende de planos-pm.js (PM, pmModal_, pmChamar_, pmToast_, pmRecarregar_, pmRender_, pmFmtData_). */
-var PMG = { v: { planilha: '', aba: 'Vinculo', inicio: '', porDia: 4, modo: 'menor', criar: true, prev: null, pedido: null }, dados: null };
+var PMG = { v: { planilha: '', aba: 'Vinculo', inicio: '', porDia: 4, modo: 'menor', criar: true, ocultar: false, prev: null, pedido: null }, dados: null };
 
 function pmgVinculoAbrir_() { PMG.v.prev = null; if (!PMG.v.inicio) PMG.v.inicio = pmProxSegunda_(pmHoje_()); pmgVinculoRender_(); }
 
@@ -15,10 +15,11 @@ function pmgVinculoRender_() {
     <div class="fg"><label>Primeira O.S.</label><select id="pmg-modo">
       <option value="menor"${v.modo === 'menor' ? ' selected' : ''}>Começa pela menor frequência (as maiores entram após um ciclo)</option>
       <option value="completa"${v.modo === 'completa' ? ' selected' : ''}>Já completa (todas as frequências, inclusive anual)</option></select></div>
+    <label style="display:flex;gap:6px;align-items:center;font-size:14px;margin:8px 0"><input type="checkbox" id="pmg-ocu" style="width:16px;height:16px"${v.ocultar ? ' checked' : ''}> Ocultar das preventivas os ativos marcados com “—” (fora do escopo)</label>
     <button class="btn btn-sm btn-gh" onclick="pmgVinculoPrevia_()">Prévia</button>`;
   if (x) {
     const lista = (t, a) => a.length ? `<div style="margin-top:6px;font-weight:600">${t} (${a.length})</div><div style="max-height:120px;overflow:auto;font-size:12px">${a.map(e => `${e.linha ? 'linha ' + e.linha + ' · ' : ''}${_esc(e.id)}: ${_esc(e.motivo)}`).join('<br>')}</div>` : '';
-    h += `<div style="margin-top:12px;font-size:14px">${r.previa ? 'PRÉVIA (nada gravado)' : '<b>GRAVADO</b>'}: <b>${x.vincular}</b> ativo(s) vinculados · <b>${x.comPlano}</b> com plano novo (${x.planos} planos) · ${x.semModelo} sem modelo${x.semFreq ? ' · ' + x.semFreq + ' com modelo sem item ativo' : ''}${x.ultima ? ' · última primeira data ' + pmFmtData_(x.ultima) : ''}</div>`
+    h += `<div style="margin-top:12px;font-size:14px">${r.previa ? 'PRÉVIA (nada gravado)' : '<b>GRAVADO</b>'}: <b>${x.vincular}</b> ativo(s) vinculados · <b>${x.comPlano}</b> com plano novo (${x.planos} planos) · ${x.semModelo} sem modelo${x.foraEscopo ? ' (' + x.foraEscopo + ' fora do escopo)' : ''}${x.ocultados ? ' · ' + x.ocultados + ' ocultado(s)' : ''}${x.semFreq ? ' · ' + x.semFreq + ' com modelo sem item ativo' : ''}${x.ultima ? ' · última primeira data ' + pmFmtData_(x.ultima) : ''}</div>`
       + (x.amostra.length ? `<div style="font-size:12px;color:var(--txt3)">${x.amostra.map(_esc).join('<br>')}</div>` : '')
       + lista('Erros (não entram)', x.erros) + lista('Pulados', x.pulados)
       + (r.previa && x.vincular ? '<div style="margin-top:12px"><button class="btn btn-p" onclick="pmgVinculoGravar_()">Gravar</button></div>' : '');
@@ -29,8 +30,8 @@ function pmgVinculoRender_() {
 function pmgVinculoLer_() {
   const v = PMG.v, g = id => document.getElementById(id);
   v.planilha = g('pmg-url').value.trim(); v.aba = g('pmg-aba').value.trim() || 'Vinculo';
-  v.criar = g('pmg-criar').value === '1'; v.inicio = g('pmg-ini').value; v.porDia = Number(g('pmg-dia').value); v.modo = g('pmg-modo').value;
-  return { action: 'pmImportarVinculo', planilha: v.planilha, aba: v.aba, criarPlanos: v.criar, inicio: v.inicio, porDia: v.porDia, modo: v.modo };
+  v.criar = g('pmg-criar').value === '1'; v.inicio = g('pmg-ini').value; v.porDia = Number(g('pmg-dia').value); v.modo = g('pmg-modo').value; v.ocultar = g('pmg-ocu').checked;
+  return { action: 'pmImportarVinculo', ocultarForaEscopo: v.ocultar, planilha: v.planilha, aba: v.aba, criarPlanos: v.criar, inicio: v.inicio, porDia: v.porDia, modo: v.modo };
 }
 async function pmgVinculoPrevia_() {
   const p = pmgVinculoLer_();
@@ -45,8 +46,10 @@ async function pmgVinculoGravar_() {
   const r = await pmChamar_({ ...PMG.v.pedido, real: true, esperado: { vincular: r0.resumo.vincular, planos: r0.resumo.planos } });
   if (!r || !r.ok) return;
   PMG.v.prev = r; pmgVinculoRender_(); pmToast_('Vínculos gravados.', 'ok');
-  const porId = await apiGet({ action: 'pmPlanosTela' });
-  if (porId && porId.ok) { PM.dados = porId; PM.idx = pmIndexar_(porId); pmRender_(); }
+  const vin = r.vinculos || {};
+  (db.maquinas || []).forEach(m => { if (Object.prototype.hasOwnProperty.call(vin, m.id)) m.modeloPadrao = vin[m.id]; });
+  PREV_MODELOS_CACHE = null;
+  if (await pmRecarregar_()) pmRender_();
 }
 
 async function pmgAbrir_() {

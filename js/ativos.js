@@ -3,6 +3,8 @@
    Muffato Foods
    ══════════════════════════════════════════════════════════════════ */
 let _editType=null,_editIdx=null;
+// Lista de modelos de manutenção (GET planos_list). Vivia no preventiva.js, removido na v26; sem ela o cadastro/edição de ativo quebrava.
+var PREV_MODELOS_CACHE = null;
 
 function toggleAtFold(id) {
   document.getElementById(id).classList.toggle('open');
@@ -79,7 +81,8 @@ async function popularModeloPadraoSelect() {
   if (!sel) return;
   const cur = sel.value;
   try {
-    if (!PREV_MODELOS_CACHE) PREV_MODELOS_CACHE = await apiGet({ action: 'planos_list' });
+    if (!Array.isArray(PREV_MODELOS_CACHE)) { const l = await apiGet({ action: 'planos_list' }); PREV_MODELOS_CACHE = Array.isArray(l) ? l : null; }
+    if (!PREV_MODELOS_CACHE) return;
     sel.innerHTML = '<option value="">Nenhum (seleciona manual na OS)</option>' +
       PREV_MODELOS_CACHE.map(n=>`<option value="${_esc(n)}">${_esc(n)}</option>`).join('');
     if (cur) sel.value = cur;
